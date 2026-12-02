@@ -33,6 +33,7 @@ from fontTools.varLib.instancer import instantiateVariableFont
 
 from families import FAMILIES, FONT_VERSION_STRING
 import collisions
+import outlines
 from rounding import MANUFACTURER, VENDOR_ID
 
 SCHEMA = 1
@@ -391,6 +392,43 @@ def audit_collisions(audit, root, baseline_root):
                                for _, pair, gap, base in found[:20]]})
 
 
+def exact_glyphs(font, family):
+    """Glyphs that keep upstream geometry on purpose, with their `.suffix` alternates."""
+    if not family.exact_geometry:
+        return frozenset()
+    bases = {name for code, name in font.getBestCmap().items() if code in family.exact_geometry}
+    return frozenset(name for name in font.getGlyphOrder() if name.split(".")[0] in bases)
+
+
+def audit_geometry(audit, root, family, allowlist):
+    """No exposed convex corner may stay sharp, at the masters or between them,
+    except allowlisted glyphs; no join smooth at every master may kink between."""
+    tag, low, default, high = family.axis
+    masters = sorted({low, default, high})
+    locations = sorted(set(masters) | ({value for value in INTERMEDIATES if low < value < high}
+                                       if not family.element_shapes else set()))
+    for slope in family.slopes:
+        path = Path(root) / "variable" / f"{family.variable_stem(family.key, slope)}.ttf"
+        if not path.is_file():
+            audit.check(f"geometry:{slope}:sharp-corners", False, "Missing variable font")
+            continue
+        print(f"  Geometry {path.name}", flush=True)
+        skip = exact_glyphs(TTFont(path), family) | {".notdef"} | set(allowlist)
+        sharp = {}
+        for value in locations:
+            for name, corners in outlines.sharp_corners(outlines.instance(path, {tag: value}), skip).items():
+                sharp.setdefault(name, {})[str(value)] = corners
+        audit.check(f"geometry:{slope}:sharp-corners", not sharp,
+                    {"threshold_degrees": outlines.SHARP_TURN, "glyphs": len(sharp),
+                     "worst": dict(sorted(sharp.items())[:40])})
+        between = [value for value in locations if value not in masters]
+        if len(masters) > 1 and between:
+            kinks = outlines.interpolation_kinks(path, tag, masters, between)
+            audit.check(f"geometry:{slope}:interpolation-kinks", not kinks,
+                        {"threshold_degrees": outlines.KINK_DEGREES, "glyphs": len(kinks),
+                         "worst": dict(sorted(kinks.items())[:40])})
+
+
 def comparable(data):
     return {key: {k: v for k, v in item.items() if k != "path"}
             for key, item in data["fonts"].items()}
@@ -677,6 +715,9 @@ def main():
                 audit.check(f"instance:{key}:advances", static["advances"] == instance["advances"])
         audit_delivery(audit, args.fonts, baseline, guard)
         audit_collisions(audit, args.fonts, args.source_baseline)
+        corner_allowlist = Path("sources") / family.key / "sharp-corner-allowlist.json"
+        audit_geometry(audit, args.fonts, family,
+                       json.loads(corner_allowlist.read_text()) if corner_allowlist.is_file() else {})
         report["inventory"] = {key: {"path": value["path"], "glyph_count": len(value["glyphs"]),
                                       "cmap_count": len(value["cmap"]), "axes": value["axes"],
                                       "feature_effects": value["shaping"]["feature_effects"]}

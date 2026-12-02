@@ -35,18 +35,17 @@ from pathlib import Path
 import openstep_plist
 import pathops
 from fontTools.otlLib.optimize import compact
-from fontTools.pens.basePen import BasePen
 from fontTools.ttLib import TTFont
 from fontTools.ttLib.removeOverlaps import removeOverlaps
 from gftools.fix import fix_unhinted_font
 from glyphsLib import GSFont
 from glyphsLib.filters.eraseOpenCorners import EraseOpenCornersPen
-from glyphsLib.classes import CURVE, LINE, OFFCURVE, GSNode, GSPath
+from glyphsLib.classes import CURVE, LINE, OFFCURVE, GSNode
 
 import collisions
 from families import FAMILIES, Family
 from rounding import (Contour, GeometryError, OutlineContext, classify_corner, evaluate, filled, ink_side,
-                      measure_stems, round_font, section, split, tangent)
+                      items_path, measure_stems, round_font, section, split, tangent, union_contours)
 
 ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM_SCRIPTS = ROOT / "sources" / "GoeistSerif" / "upstream" / "scripts"
@@ -432,91 +431,6 @@ def cap_terminals(font, stems, profile, radius, max_edge, stats):
                     break
 
 
-class _CubicRecorder(BasePen):
-    """Records outlines as moveTo/lineTo/curveTo/closePath; quadratics become cubics."""
-
-    def __init__(self):
-        super().__init__(None)
-        self.value = []
-
-    def _moveTo(self, point):
-        self.value.append(("moveTo", (point,)))
-
-    def _lineTo(self, point):
-        self.value.append(("lineTo", (point,)))
-
-    def _curveToOne(self, a, b, c):
-        self.value.append(("curveTo", (a, b, c)))
-
-    def _closePath(self):
-        self.value.append(("closePath", ()))
-
-
-def _smooth(previous, point, following):
-    a, b = _sub(point, previous), _sub(following, point)
-    return (math.hypot(*a) > 1e-9 and math.hypot(*b) > 1e-9
-            and abs(a[0] * b[1] - a[1] * b[0]) < 1e-3 * math.hypot(*a) * math.hypot(*b)
-            and _dot(a, b) > 0)
-
-
-def _clean(items, tolerance=1.5):
-    """Drop the sub-unit segments and split lines that skia leaves at crossings.
-
-    `items` is one closed contour as segments (each a list of (point, type),
-    ending on its on-curve point; each starts where the previous ends). A
-    segment whose points all lie within `tolerance` of its start is removed,
-    and consecutive collinear lines merge, so a corner cut into slivers becomes
-    one corner again.
-    """
-    changed = True
-    while changed and len(items) > 3:
-        changed = False
-        for index, item in enumerate(items):
-            start = items[index - 1][-1][0]
-            if all(math.dist(start, point) < tolerance for point, _ in item):
-                end = item[-1][0]
-                del items[index]
-                # Keep the contour closed: the previous segment now ends here.
-                previous = items[index - 1]
-                previous[-1] = (end, previous[-1][1])
-                if len(previous) == 3:
-                    previous[1] = (_add(previous[1][0], _sub(end, start)), OFFCURVE)
-                changed = True
-                break
-            following = items[(index + 1) % len(items)]
-            if len(item) == 1 and len(following) == 1:
-                a, b, c = start, item[0][0], following[0][0]
-                if _collinear(_sub(b, a), _sub(c, b), 1e-3):
-                    del items[index]
-                    changed = True
-                    break
-            # A stub of line continuing a curve's tangent joins that curve.
-            if len(item) == 1 and math.dist(start, item[0][0]) < 4:
-                end = item[0][0]
-                handle = next((p for p, _ in following[:2] if math.dist(p, end) > 1e-6), None) \
-                    if len(following) == 3 else None
-                previous = items[index - 1]
-                before = next((p for p, _ in reversed(previous[:2]) if math.dist(p, start) > 1e-6), None) \
-                    if len(previous) == 3 else None
-                if handle and _collinear(_sub(end, start), _sub(handle, end)):
-                    del items[index]
-                    changed = True
-                    break
-                if before and _collinear(_sub(start, before), _sub(end, start)):
-                    previous[1] = (_add(previous[1][0], _sub(end, start)), OFFCURVE)
-                    previous[2] = (end, previous[2][1])
-                    del items[index]
-                    changed = True
-                    break
-    return items
-
-
-def _collinear(u, v, tolerance=0.02):
-    """Same direction within `tolerance` radians."""
-    lu, lv = math.hypot(*u), math.hypot(*v)
-    return lu > 1e-9 and lv > 1e-9 and _dot(u, v) > 0 and abs(u[0] * v[1] - u[1] * v[0]) < tolerance * lu * lv
-
-
 def remove_overlaps(font):
     """Erase open corners, then union every master layer's own paths.
 
@@ -542,34 +456,11 @@ def remove_overlaps(font):
                     else:
                         pen.curveTo(*segment.points[1:])
                 pen.closePath()
-            union = pathops.simplify(ink, clockwise=False)
-            recording = _CubicRecorder()
-            union.draw(recording)
-            paths = []
-            for operator, points in recording.value:
-                if operator == "moveTo":
-                    start, items = points[0], []
-                elif operator == "lineTo":
-                    items.append([(points[0], LINE)])
-                elif operator == "curveTo":
-                    items.append([(points[0], OFFCURVE), (points[1], OFFCURVE), (points[2], CURVE)])
-                else:
-                    if not items or math.dist(items[-1][-1][0], start) > 1e-9:
-                        items.append([(start, LINE)])
-                    paths.append(_clean(items))
+            union = union_contours(ink)
             for path in list(layer.paths):
                 layer.shapes.remove(path)
-            for items in paths:
-                flat = [node for item in items for node in item]
-                nodes = []
-                for index, (position, kind) in enumerate(flat):
-                    smooth = kind != OFFCURVE and (flat[index - 1][1] == OFFCURVE or flat[(index + 1) % len(flat)][1] == OFFCURVE) \
-                        and _smooth(flat[index - 1][0], position, flat[(index + 1) % len(flat)][0])
-                    nodes.append(GSNode(position, type=kind, smooth=smooth))
-                path = GSPath()
-                path.closed = True
-                path.nodes = nodes
-                layer.shapes.insert(len(layer.paths), path)
+            for items in union:
+                layer.shapes.insert(len(layer.paths), items_path(items))
             changed += 1
     return changed
 

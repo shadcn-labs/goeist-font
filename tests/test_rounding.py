@@ -19,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from families import FAMILIES, FONT_VERSION  # noqa: E402
 from rounding import (  # noqa: E402
     Contour, GeometryError, OutlineContext, add_automatic_ligatures, add_intermediate_layers, classify_corner,
-    cross, dot, equalize_join_ratios, evaluate, filled,
-    point, prepare_corners, proper_intersection, round_font, sub,
+    cross, dot, equalize_join_ratios, evaluate, filled, plan_corners,
+    point, prepare_corners, proper_intersection, round_font, section, signed_area, stadium_radius, sub,
     tangent, write_contour,
 )
 
@@ -277,17 +277,80 @@ class RoundedGeometryTests(unittest.TestCase):
                          "Goeist-Italic[wght]")
         self.assertEqual(font.instances[0].customParameters["fileName"], "Geist[wght]")
 
-    def test_round_nib_profile_fully_rounds_acute_apex(self):
-        chevron = [(0, 400), (50, 400), (100, 150), (150, 400), (200, 400), (100, 0)]
+    def test_radius_blends_with_turn_instead_of_stepping(self):
+        profile = FAMILIES["Goeist"].profile
+        self.assertAlmostEqual(profile.factor(90), profile.terminal)
+        self.assertAlmostEqual(profile.factor(130), profile.acute)
+        # A symmetric apex measured at 109.8° on one side and 110.2° on the
+        # other used to get radii 2.4x apart.
+        self.assertLess(abs(profile.factor(109.8) - profile.factor(110.2)), 0.01)
 
-        def apex_radius(profile):
+    def test_acute_apex_recedes_at_most_the_recession_cap(self):
+        chevron = [(154, 400), (230, 400), (300, 150), (370, 400), (446, 400), (300, 0)]  # 40° apex
+        for family in ("Goeist", "GoeistMono"):
+            profile = FAMILIES[family].profile
             contour = Contour(polygon(chevron))
-            corners, _, exceptions = prepare_corners(contour, [contour.polygon()], 40, profile)
-            self.assertEqual(exceptions, [])
-            return corners[5].radius
+            corners, _, _ = prepare_corners(contour, [contour.polygon()], 40, profile)
+            apex = corners[5].curve
+            reach = min(evaluate(apex, i / 32)[1] for i in range(33))
+            self.assertLessEqual(reach, profile.recession * 40 + 1e-6)
+            self.assertGreater(reach, 1)
 
-        self.assertAlmostEqual(apex_radius(FAMILIES["Goeist"].profile), 40 * 0.22)
-        self.assertAlmostEqual(apex_radius(FAMILIES["GoeistMono"].profile), 40 * 0.52)
+    def test_self_looping_or_framed_contours_are_not_stadiums(self):
+        mono = FAMILIES["GoeistMono"].profile
+        # A star polygon turns one way at every corner but loops twice.
+        star = [(100 + 90 * math.cos(math.pi / 2 + k * 4 * math.pi / 5),
+                 100 + 90 * math.sin(math.pi / 2 + k * 4 * math.pi / 5)) for k in range(5)]
+        self.assertIsNone(stadium_radius(Contour(polygon(star)), [], 86, mono))
+        frame, window = rectangle(120, 120), rectangle(60, 60, 30, 30, clockwise=True)
+        self.assertIsNone(stadium_radius(Contour(frame), [Contour(window).polygon()], 86, mono))
+        self.assertAlmostEqual(stadium_radius(Contour(frame), [], 86, mono), 60)
+
+    def test_one_radius_fraction_per_corner_across_layers(self):
+        # The fillet at the origin would cut into a counter in the heavy
+        # layer only; both layers must keep the same radius-to-stem ratio.
+        profile = dataclasses.replace(FAMILIES["Goeist"].profile, local=None)
+        light, heavy = Contour(rectangle()), Contour(rectangle())
+        counter = Contour(rectangle(10, 10, 3, 3, clockwise=True))
+        corners, _, exceptions = plan_corners(
+            [light, heavy], [[light.polygon()], [heavy.polygon(), counter.polygon()]], [20, 40], profile)
+        self.assertLess(corners[1][0].radius, 40 * 0.52 * 0.9)
+        self.assertAlmostEqual(corners[0][0].radius / 20, corners[1][0].radius / 40, places=6)
+        self.assertTrue(any(e["reason"] == "local_radius_reduction" for e in exceptions[0]))
+
+    def test_slanted_stroke_end_gets_one_radius_at_both_corners(self):
+        slant = 700 * math.tan(math.radians(12))
+        contour = Contour(polygon([(0, 0), (80, 0), (80 + slant, 700), (slant, 700)]))
+        corners, _, _ = prepare_corners(contour, [contour.polygon()], 80)
+        self.assertAlmostEqual(corners[0].radius, corners[1].radius, places=6)
+
+    def test_fillet_meets_a_turning_curve_in_one_direction_in_every_layer(self):
+        # The curve leaving the corner turns at different rates in the two
+        # layers, so natural joins would point different ways and kink when
+        # interpolated; matched joins share one direction.
+        def layer(handle, shoulder):
+            path = polygon([(0, 0), (200, 0)])
+            path.nodes.extend([GSNode((200, handle), type=OFFCURVE), GSNode(shoulder, type=OFFCURVE),
+                               GSNode((100, 200), type=CURVE), GSNode((0, 200), type=LINE)])
+            return Contour(path)
+        layers = [layer(80, (150, 200)), layer(30, (195, 190))]
+        corners, reasons, _ = plan_corners(layers, [[c.polygon()] for c in layers], [40, 80])
+        directions = [tangent(section(c.segments[1].points, corners[k][1].end, 1)) for k, c in enumerate(layers)]
+        self.assertAlmostEqual(cross(*directions), 0, places=4)
+        self.assertEqual(reasons[0]["matched_join_directions"], 1)
+
+    def test_corner_hidden_in_one_layer_gets_a_real_support_fillet(self):
+        exposed, covered = Contour(rectangle()), Contour(rectangle())
+        cover = Contour(rectangle(40, 40, 80, -20))
+        corners, _, _ = plan_corners([exposed, covered], [[exposed.polygon()],
+                                                          [covered.polygon(), cover.polygon()]], [20, 20])
+        self.assertFalse(corners[0][1].support)
+        self.assertTrue(corners[1][1].support)
+        self.assertGreater(math.dist(corners[1][1].curve[0], corners[1][1].curve[-1]), 1)
+        write_contour(exposed, set(corners[0]), corners[0])
+        write_contour(covered, set(corners[0]), corners[1])
+        self.assertEqual([n.type for n in exposed.path.nodes], [n.type for n in covered.path.nodes])
+        self.assertTrue(all(segment.length > 0.5 for segment in Contour(covered.path).segments))
 
     def test_round_nib_stroke_end_is_circular_not_elliptical(self):
         contour = Contour(rectangle(width=40, height=400))
@@ -295,7 +358,8 @@ class RoundedGeometryTests(unittest.TestCase):
         corner = corners[0]  # bottom-left: short bottom edge limits the trim
         start, end = corner.curve[0], corner.curve[-1]
         self.assertAlmostEqual(math.dist(start, (0, 0)), math.dist(end, (0, 0)), places=6)
-        self.assertAlmostEqual(corner.radius, 40 * 0.48)
+        # A semicircle short of the flat that keeps it off the integer grid.
+        self.assertTrue(0.45 * 40 < corner.radius < 0.5 * 40)
 
     def test_round_nib_turns_dot_wider_than_stem_into_circle(self):
         def dot_radii(profile):
@@ -404,6 +468,64 @@ class RoundedGeometryTests(unittest.TestCase):
         path.nodes[0].type = "qcurve"
         with self.assertRaisesRegex(GeometryError, "Unsupported segment"):
             Contour(path)
+
+
+def glyph_with(font, name, shapes_per_master, width=600):
+    glyph = GSGlyph(name)
+    for master in font.masters:
+        layer = GSLayer()
+        layer.layerId = layer.associatedMasterId = master.id
+        layer.width = width
+        layer.shapes.extend(shapes_per_master(master.id))
+        glyph.layers.append(layer)
+    font.glyphs.append(glyph)
+    return glyph
+
+
+def outline_points(layer):
+    return [p for path in layer.paths for p in Contour(path).polygon()]
+
+
+class OpticalCorrectionTests(unittest.TestCase):
+    def setUp(self):
+        self.font = source_font()
+        dips = {"Thin": 10, "Regular": 12, "Black": 14}
+        glyph_with(self.font, "o", lambda m: [polygon([(50, -dips[m]), (450, -dips[m]), (450, 530), (50, 530)])])
+
+    def test_abutting_component_merges_without_exposed_corner(self):
+        # Like Cyrillic En with descender: a component stem and an L-shaped
+        # path whose top corner starts inside the stem's ink.
+        widths = {"Thin": 32, "Regular": 84, "Black": 194}
+        glyph_with(self.font, "Hdescender", lambda m: [
+            GSComponent("H"),
+            polygon([(widths[m] + 40, -150), (widths[m] + 40, 60), (widths[m] - 20, 60),
+                     (widths[m] - 20, 0), (widths[m], 0), (widths[m], -150)])])
+        rounded, report = round_font(self.font)
+        self.assertIn("Hdescender", [g["name"] for g in report["glyphs"]])
+        self.assertEqual(report["overlaps_kept"], [])
+        for layer in rounded.glyphs["Hdescender"].layers:
+            self.assertEqual(len(layer.components), 0)
+            polygons = [Contour(path).polygon() for path in layer.paths]
+            for path in layer.paths:
+                contour = Contour(path)
+                reasons = {classify_corner(contour, i, polygons, 20)[0] for i in range(len(contour.nodes))}
+                self.assertNotIn("convex", reasons, layer.layerId)
+
+    def test_square_dot_becomes_equal_area_circle_within_its_gap(self):
+        glyph_with(self.font, "period", lambda m: [rectangle(90, 90, 50, 0)])
+        rounded, report = round_font(self.font)
+        self.assertEqual(report["counts"]["circular_dots"], 1)
+        for layer in rounded.glyphs["period"].layers:
+            contour = Contour(layer.paths[0])
+            self.assertTrue(all(node.type == CURVE and node.smooth for node in contour.nodes))
+            self.assertAlmostEqual(abs(signed_area(contour.polygon())), 90 * 90, delta=90 * 90 * 0.01)
+        # In a colon whose dots sit 20 units apart, both circles grow into
+        # the same gap: each may close half of GAP_SHARE.
+        glyph_with(self.font, "colon", lambda m: [GSComponent("period"), GSComponent("period", offset=(0, 110))])
+        rounded, _ = round_font(self.font)
+        for layer in rounded.glyphs["period"].layers:
+            ys = [y for _, y in outline_points(layer)]
+            self.assertLessEqual(max(ys), 45 + (45 + 20) - (1 - 0.25 / 2) * 20 + 0.5)
 
 
 if __name__ == "__main__":
