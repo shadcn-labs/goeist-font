@@ -21,16 +21,16 @@ Modifications
   The liga feature Glyphs.app derives from `a_b.liga` glyph names is recreated.
 
   Upright: measured stems Thin 32.0, Regular 86.0, UltraBlack 175.0 units.
-    7856 corners rounded over 2985 design layers, 3 with a locally reduced radius, 1 support fillets for interpolation.
-    211 glyphs with merged overlaps, 1 glyphs whose dots became circles.
+    7844 corners rounded over 2985 design layers, 3 with a locally reduced radius, 1 support fillets for interpolation.
+    221 glyphs with merged overlaps, 1 glyphs whose dots became circles.
     282 fillets meeting curves given one join direction in every master.
-    96 fillet joins on turning edges given one handle ratio in every master; 1190 kept circular handles, so the variable font can still bend slightly at those joins between masters.
+    102 fillet joins on turning edges given one handle ratio in every master; 1188 kept circular handles, so the variable font can still bend slightly at those joins between masters.
 
   Italic: measured stems Thin Italic 30.6, Italic 85.9, Black Italic 174.9 units.
-    8582 corners rounded over 2952 design layers, 6 with a locally reduced radius, 7 support fillets for interpolation.
-    233 glyphs with merged overlaps, 1 glyphs whose dots became circles.
+    8570 corners rounded over 2952 design layers, 6 with a locally reduced radius, 7 support fillets for interpolation.
+    242 glyphs with merged overlaps, 1 glyphs whose dots became circles.
     306 fillets meeting curves given one join direction in every master.
-    202 fillet joins on turning edges given one handle ratio in every master; 2464 kept circular handles, so the variable font can still bend slightly at those joins between masters.
+    201 fillet joins on turning edges given one handle ratio in every master; 2461 kept circular handles, so the variable font can still bend slightly at those joins between masters.
   Upright static instances: every named weight rounded from its own interpolated outline (7002 intermediate layers), not interpolated between rounded masters.
   Italic static instances: every named weight rounded from its own interpolated outline (6936 intermediate layers), not interpolated between rounded masters.
 

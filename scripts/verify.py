@@ -400,20 +400,30 @@ def exact_glyphs(font, family):
     return frozenset(name for name in font.getGlyphOrder() if name.split(".")[0] in bases)
 
 
+def allowed_glyphs(allowlist, slope):
+    """Allowlisted glyph names for `slope`. An entry is a reason (every slope)
+    or {"slopes": [...], "reason": ...} for an exception that only one slope has."""
+    return {name for name, entry in allowlist.items()
+            if isinstance(entry, str) or slope in entry["slopes"]}
+
+
 def audit_geometry(audit, root, family, allowlist):
-    """No exposed convex corner may stay sharp, at the masters or between them,
-    except allowlisted glyphs; no join smooth at every master may kink between."""
+    """No exposed convex corner may stay sharp, at the masters, the named
+    weights or between them, except allowlisted glyphs; no join smooth at
+    every master may kink between."""
     tag, low, default, high = family.axis
     masters = sorted({low, default, high})
-    locations = sorted(set(masters) | ({value for value in INTERMEDIATES if low < value < high}
-                                       if not family.element_shapes else set()))
+    between = sorted(set() if family.element_shapes else (
+        {style.weight for style in family.styles} | {value for value in INTERMEDIATES if low < value < high})
+        - set(masters))
+    locations = sorted(set(masters) | set(between))
     for slope in family.slopes:
         path = Path(root) / "variable" / f"{family.variable_stem(family.key, slope)}.ttf"
         if not path.is_file():
             audit.check(f"geometry:{slope}:sharp-corners", False, "Missing variable font")
             continue
         print(f"  Geometry {path.name}", flush=True)
-        skip = exact_glyphs(TTFont(path), family) | {".notdef"} | set(allowlist)
+        skip = exact_glyphs(TTFont(path), family) | {".notdef"} | allowed_glyphs(allowlist, slope)
         sharp = {}
         for value in locations:
             for name, corners in outlines.sharp_corners(outlines.instance(path, {tag: value}), skip).items():
@@ -421,7 +431,6 @@ def audit_geometry(audit, root, family, allowlist):
         audit.check(f"geometry:{slope}:sharp-corners", not sharp,
                     {"threshold_degrees": outlines.SHARP_TURN, "glyphs": len(sharp),
                      "worst": dict(sorted(sharp.items())[:40])})
-        between = [value for value in locations if value not in masters]
         if len(masters) > 1 and between:
             kinks = outlines.interpolation_kinks(path, tag, masters, between)
             audit.check(f"geometry:{slope}:interpolation-kinks", not kinks,

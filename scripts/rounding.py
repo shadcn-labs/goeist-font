@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import itertools
 import json
 import math
 from collections import Counter
@@ -251,16 +252,25 @@ class OutlineContext:
         key = (glyph.name, layer.layerId)
         if key in self.cache:
             return self.cache[key]
+        result = InkGeometry()
+        for polygons, ink in self.members(glyph, layer, stack):
+            result.ink.addPath(ink)
+            result.extend(polygons)
+        self.cache[key] = result
+        return result
+
+    def members(self, glyph, layer, stack=()):
+        """(polygons, ink) of the layer's own paths, then of each component as placed."""
         if glyph.name in stack:
             raise GeometryError(f"Component cycle: {' -> '.join((*stack, glyph.name))}")
-        result = InkGeometry()
+        own, ink = [], pathops.Path()
         # Ink as compiled: glyphsLib erases Glyphs open corners (the crossing
         # loops that cut a terminal or an arrow tip) at export, so a loop corner
         # is not exposed ink and must not be filleted into a visible blob.
-        pen = EraseOpenCornersPen(result.ink.getPen())
+        pen = EraseOpenCornersPen(ink.getPen())
         for path in layer.paths:
             contour = Contour(path)
-            result.append(contour.polygon())
+            own.append(contour.polygon())
             pen.moveTo(contour.segments[0].points[0])
             for segment in contour.segments:
                 if len(segment.points) == 2:
@@ -268,6 +278,7 @@ class OutlineContext:
                 else:
                     pen.curveTo(*segment.points[1:])
             pen.closePath()
+        result = [(own, ink)]
         for component in layer.components:
             base = self.font.glyphs[component.name]
             if base is None:
@@ -286,9 +297,7 @@ class OutlineContext:
                 # when they decompose it, so its ink adds to the glyph's.
                 ink.reverse()
                 polygons = [polygon[::-1] for polygon in polygons]
-            result.ink.addPath(ink)
-            result.extend(polygons)
-        self.cache[key] = result
+            result.append((polygons, ink))
         return result
 
 
@@ -591,14 +600,16 @@ def safe_corner(corner, contour, index, polygons):
 
 def planned_radius(proposal, turn, stem, profile: Profile, stadium=None):
     """Radius before trim limits: the profile at the corner's shared turn,
-    capped by the apex recession and the local stroke, raised to a stadium's."""
+    capped by the apex recession at this layer's own turn (so no master's tip
+    recedes past the limit, however much sharper it is than the mean) and by
+    the local stroke, raised to a stadium's."""
     radius = stem * profile.factor(math.degrees(turn))
-    weight = profile.acuteness(math.degrees(turn))
+    weight = profile.acuteness(math.degrees(proposal.turn))
     if profile.recession and weight > 0:
         # A circle of radius r in a wedge of interior angle φ meets the
         # wedge's bisector r(1/sin(φ/2) - 1) short of the apex. The allowed
         # recession widens toward squarer corners, so the cap never steps.
-        half = (math.pi - turn) / 2
+        half = (math.pi - proposal.turn) / 2
         radius = min(radius, profile.recession * stem / weight / (1 / math.sin(half) - 1))
     if profile.local:
         radius = min(radius, profile.local * proposal.thickness)
@@ -1291,16 +1302,24 @@ def items_path(items):
     return path
 
 
-def overlapping(geometry, layer):
-    """True where shapes overlap (the nonzero and even-odd fills differ) or a
-    path crosses itself (Geist Mono's L and N, some arrows), so the outline a
-    user sees is not the outline as drawn."""
+def overlapping_members(members):
+    """Indices of a layer's `OutlineContext.members` that take part in an
+    overlap: shapes whose filled areas intersect, and the layer's own paths
+    where they overlap each other or a path crosses itself (Geist Mono's L and
+    N, some arrows), so the outline a user sees is not the outline as drawn."""
+    found = set()
+    own_polygons, own_ink = members[0]
     evenodd = pathops.Path()
-    evenodd.addPath(geometry.ink)
+    evenodd.addPath(own_ink)
     evenodd.fillType = pathops.FillType.EVEN_ODD
-    if pathops.simplify(geometry.ink).area - pathops.simplify(evenodd).area > 0.5:
-        return True
-    return any(not simple_polygon(polygon) for polygon in geometry[:len(layer.paths)])
+    if (pathops.simplify(own_ink).area - pathops.simplify(evenodd).area > 0.5
+            or any(not simple_polygon(polygon) for polygon in own_polygons)):
+        found.add(0)
+    filled_areas = [pathops.simplify(ink) for _, ink in members]
+    for i, j in itertools.combinations(range(len(members)), 2):
+        if pathops.op(filled_areas[i], filled_areas[j], pathops.PathOp.INTERSECTION).area > 0.5:
+            found |= {i, j}
+    return found
 
 
 def align_unions(unions):
@@ -1366,15 +1385,26 @@ def merge_overlaps(font, context, skip):
         if skip(glyph):
             continue
         for group in layer_groups(glyph, font):
-            geometries = [context.polygons(glyph, layer) for layer in group]
-            if not any(overlapping(geometry, layer) for geometry, layer in zip(geometries, group)):
+            members = [context.members(glyph, layer) for layer in group]
+            # Merge the same shapes in every layer, so they still correspond.
+            taking = set().union(*(overlapping_members(layer_members) for layer_members in members))
+            if not taking:
                 continue
-            aligned = align_unions([union_contours(geometry.ink) for geometry in geometries])
+            unions = []
+            for layer_members in members:
+                ink = pathops.Path()
+                for index in sorted(taking):
+                    ink.addPath(layer_members[index][1])
+                unions.append(union_contours(ink))
+            aligned = align_unions(unions)
             if aligned is None:
                 incompatible.append(glyph.name)
                 continue
             for layer, contours in zip(group, aligned):
-                for shape in list(layer.shapes):
+                # Shapes outside the overlap (an accent over a merged base) stay as drawn.
+                removed = (list(layer.paths) if 0 in taking else []) + [
+                    component for index, component in enumerate(layer.components, 1) if index in taking]
+                for shape in removed:
                     layer.shapes.remove(shape)
                 for items in contours:
                     layer.shapes.append(items_path(items))
@@ -1572,23 +1602,35 @@ def round_dots(font, pristine, masters, skip, roundness):
                           for contour, geometry, stem in zip(contours, geometries, stems)]
                 if not all(shapes):
                     continue
-                rows, growth = [], 1.0
-                for layer, points, roundness in zip(group, shapes, shapes_wanted):
+                rows, growth, fits = [], 1.0, True
+                for layer, points, roundness, geometry in zip(group, shapes, shapes_wanted, geometries):
                     area = signed_area(points)
                     edges = list(zip(points, points[1:] + points[:1]))
                     center = (sum(cross(a, b) * (a[0] + b[0]) for a, b in edges) / (6 * area),
                               sum(cross(a, b) * (a[1] + b[1]) for a, b in edges) / (6 * area))
                     inner, equal = caliper_width(points) / 2, math.sqrt(abs(area) / math.pi)
+                    # A square counter (a hole) is not a dot.
+                    fits = fits and geometry.ink.contains(center)
                     if roundness:
                         allowed = inner + overshoot(pristine, before, layer.layerId)
+                        clear = math.inf
                         pristine_glyph = pristine.glyphs[glyph.name]
                         for polygon in original.around(pristine_glyph, pristine_glyph.layers[layer.layerId],
                                                        path_index, edges=True):
                             gap = polygon_distance(points, [polygon])
-                            allowed = min(allowed, polygon_distance([center], [polygon]) - (1 - GAP_SHARE / 2) * gap)
+                            room = polygon_distance([center], [polygon]) - (1 - GAP_SHARE / 2) * gap
+                            allowed = min(allowed, room)
+                            if len(polygon) > 2:  # ink, not a side of the advance box
+                                clear = min(clear, room)
+                        # Even the smallest circle would close too much of the gap to other ink:
+                        # keep the square. An advance side only limits growth (an italic dot
+                        # may already reach past it, into the sidebearing).
+                        fits = fits and clear >= inner
                         if equal > inner:
                             growth = min(growth, max(0.0, (allowed - inner) / (equal - inner)))
                     rows.append((points, center, inner, equal, math.copysign(1, area), roundness))
+                if not fits:
+                    continue
                 for layer, (points, center, inner, equal, orientation, roundness) in zip(group, rows):
                     dot_path(layer.paths[path_index], points, center, inner + growth * max(0.0, equal - inner),
                              roundness, orientation)

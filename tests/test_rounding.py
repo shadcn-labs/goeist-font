@@ -296,6 +296,15 @@ class RoundedGeometryTests(unittest.TestCase):
             self.assertLessEqual(reach, profile.recession * 40 + 1e-6)
             self.assertGreater(reach, 1)
 
+    def test_apex_recession_holds_in_each_master_not_only_at_the_mean_turn(self):
+        sharp = [(154, 400), (230, 400), (300, 150), (370, 400), (446, 400), (300, 0)]  # 40° apex
+        blunt = [(x, y * 0.35) for x, y in sharp]  # same points, a much wider apex
+        profile = FAMILIES["Goeist"].profile
+        layers = [Contour(polygon(sharp)), Contour(polygon(blunt))]
+        corners, _, _ = plan_corners(layers, [[c.polygon()] for c in layers], [40, 40], profile)
+        apex = corners[0][5].curve
+        self.assertLessEqual(min(evaluate(apex, i / 32)[1] for i in range(33)), profile.recession * 40 + 1e-6)
+
     def test_self_looping_or_framed_contours_are_not_stadiums(self):
         mono = FAMILIES["GoeistMono"].profile
         # A star polygon turns one way at every corner but loops twice.
@@ -526,6 +535,28 @@ class OpticalCorrectionTests(unittest.TestCase):
         for layer in rounded.glyphs["period"].layers:
             ys = [y for _, y in outline_points(layer)]
             self.assertLessEqual(max(ys), 45 + (45 + 20) - (1 - 0.25 / 2) * 20 + 0.5)
+
+    def test_accent_outside_the_overlap_stays_a_component(self):
+        widths = {"Thin": 32, "Regular": 84, "Black": 194}
+        glyph_with(self.font, "Hdescenderacute", lambda m: [
+            GSComponent("H"),
+            polygon([(widths[m] + 40, -150), (widths[m] + 40, 60), (widths[m] - 20, 60),
+                     (widths[m] - 20, 0), (widths[m], 0), (widths[m], -150)]),
+            GSComponent("acutecomb", offset=(100, 750))])
+        rounded, report = round_font(self.font)
+        self.assertEqual(report["overlaps_kept"], [])
+        for layer in rounded.glyphs["Hdescenderacute"].layers:
+            self.assertEqual([component.name for component in layer.components], ["acutecomb"])
+            self.assertEqual(len(layer.paths), 1)
+
+    def test_square_counter_is_not_made_round(self):
+        glyph_with(self.font, "squarehole", lambda m: [rectangle(300, 300, 50, 0),
+                                                       rectangle(80, 80, 160, 110, clockwise=True)])
+        rounded, report = round_font(self.font)
+        self.assertEqual(report["counts"]["circular_dots"], 0)
+        for layer in rounded.glyphs["squarehole"].layers:
+            counter = min(layer.paths, key=lambda path: abs(signed_area(Contour(path).polygon())))
+            self.assertTrue(all(node.type == LINE for node in counter.nodes))
 
 
 if __name__ == "__main__":

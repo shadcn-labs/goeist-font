@@ -17,8 +17,8 @@ Modifications
   keep their drawn construction.
 
   Upright: measured stems Regular 94.0 units.
-    812 corners rounded over 916 design layers, 0 with a locally reduced radius, 0 support fillets for interpolation.
-    40 glyphs with merged overlaps.
+    800 corners rounded over 916 design layers, 0 with a locally reduced radius, 0 support fillets for interpolation.
+    41 glyphs with merged overlaps.
     226 serif tips thickened to 26 units and closed with a half-round of 13 at their original reach.
     89 cut terminals and 2 spikes capped with the inscribed 13-unit circle.
     185 layers had open corners and overlaps removed before rounding.

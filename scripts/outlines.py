@@ -16,6 +16,10 @@ from rounding import CubicRecorder
 # A corner turning less than this is a quantization artefact, not a sharp
 # corner: integer coordinates turn a Thin weight's 2-unit flat into 20-30°.
 SHARP_TURN = 45
+# A join between two curves whose point lies within this many units of the
+# line through its two handles is smooth as drawn: rounding a short handle
+# (1-2 units on a small fillet) to the grid can still turn it 45°.
+GRID_SLACK = 1.0
 # A join smooth in every master that bends more than this between masters.
 # fontTools' interpolatable reports a kink from about 12° by default.
 KINK_DEGREES = 10.0
@@ -45,7 +49,19 @@ def _corners(contour):
         incoming = _direction(before[-1], list(reversed(before[:-1])))
         outgoing = _direction(after[0], after[1:])
         if incoming and outgoing:
+            if len(before) > 2 and len(after) > 2 and _on_handle_line(before[-2], after[0], after[1]):
+                continue
             yield after[0], _turn((-incoming[0], -incoming[1]), outgoing)
+
+
+def _on_handle_line(a, p, b):
+    """True if `p` lies between handles `a` and `b`, within GRID_SLACK of their line."""
+    ab, ap = (b[0] - a[0], b[1] - a[1]), (p[0] - a[0], p[1] - a[1])
+    length = math.hypot(*ab)
+    if length < 1e-9:
+        return False
+    along = (ap[0] * ab[0] + ap[1] * ab[1]) / length
+    return 0 <= along <= length and abs(ap[0] * ab[1] - ap[1] * ab[0]) / length <= GRID_SLACK
 
 
 def sharp_corners(font: TTFont, skip=frozenset()):
