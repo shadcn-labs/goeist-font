@@ -115,12 +115,13 @@ def _bend(p, q, r):
     return abs(_turn(a, b)), min(math.hypot(*a), math.hypot(*b))
 
 
-def interpolation_kinks(path, tag, masters, between):
+def interpolation_kinks(path, masters, between):
     """{glyph: [(x, y, degrees)]} on-curve points beside at least one off-curve
     handle that are smooth (within 0.6°, arms 4+ units long) at every master
-    location and bend more than KINK_DEGREES at a location between them."""
-    master_points = [_points(instance(path, {tag: value})) for value in masters]
-    between_points = [_points(instance(path, {tag: value})) for value in between]
+    location and bend more than KINK_DEGREES at a location between them.
+    `masters` and `between` are lists of {axis tag: value} locations."""
+    master_points = [_points(instance(path, location)) for location in masters]
+    between_points = [_points(instance(path, location)) for location in between]
     found = {}
     for name, (coordinates, ends, on_curve) in master_points[0].items():
         start = 0

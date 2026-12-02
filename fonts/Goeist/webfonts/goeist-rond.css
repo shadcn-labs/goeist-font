@@ -1,0 +1,17 @@
+/* Variable family with Roundness: load this OR goeist.css OR goeist-static.css.
+   Set roundness with font-variation-settings: "ROND" 0-100 (default 50). */
+@font-face {
+  font-family: 'Goeist';
+  src: url('./Goeist[ROND,wght].woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Goeist';
+  src: url('./Goeist-Italic[ROND,wght].woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+}

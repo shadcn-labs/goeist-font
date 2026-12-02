@@ -31,6 +31,10 @@
       "types": "./font/sans.d.ts",
       "default": "./font/sans.js"
     },
+    "./font/sans-rond": {
+      "types": "./font/sans-rond.d.ts",
+      "default": "./font/sans-rond.js"
+    },
     "./font/sans-non-variable": {
       "types": "./font/sans-non-variable.d.ts",
       "default": "./font/sans-non-variable.js"
@@ -64,6 +68,7 @@
       "default": "./font/serif/heart.js"
     },
     "./sans.css": "./assets/goeist-sans/goeist-sans.css",
+    "./sans-rond.css": "./assets/goeist-sans/goeist-sans-rond.css",
     "./sans-static.css": "./assets/goeist-sans/goeist-sans-static.css",
     "./mono.css": "./assets/goeist-mono/goeist-mono.css",
     "./mono-static.css": "./assets/goeist-mono/goeist-mono-static.css",

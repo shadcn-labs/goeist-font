@@ -23,7 +23,8 @@ from statistics import median
 
 from fontTools.pens.basePen import BasePen
 from glyphsLib import GSFont
-from glyphsLib.classes import CURVE, LINE, OFFCURVE, GSAnchor, GSComponent, GSFeature, GSLayer, GSNode, GSPath
+from glyphsLib.classes import (CURVE, LINE, OFFCURVE, GSAnchor, GSAxis, GSComponent, GSFeature, GSFontMaster,
+                               GSLayer, GSNode, GSPath)
 from glyphsLib.builder.transformations.propagate_anchors import propagate_all_anchors
 from glyphsLib.filters.eraseOpenCorners import EraseOpenCornersPen
 from glyphsLib.types import Point
@@ -668,36 +669,46 @@ def edge_limits(contour, index, trims):
     return limits
 
 
-def plan_corners(contours, geometries, stems, profile: Profile = SOFT, others=None):
+def plan_corners(contours, geometries, stems, profile=SOFT, others=None):
     """Fillets for one path across compatible layers.
 
-    Each corner gets one radius rule in every layer where it is exposed: the
-    profile at its mean turn, at most `profile.local` of the stroke across the
-    corner in that layer, then the largest fraction of that radius which stays
-    inside the ink in all those layers. Two corners sharing an edge too short
-    for both (a stroke end) get the smaller radius. Layers where the corner is
-    not exposed get a tiny support fillet so topology stays shared. Returns
-    per-layer corner dicts, reason counters and exceptions.
+    `profile` is one Profile, or one per layer (the masters along a Roundness
+    axis). Each corner gets one radius rule in every layer where it is
+    exposed: its layer's profile at the corner's mean turn, at most
+    `profile.local` of the stroke across the corner, then the largest fraction
+    of that radius which stays inside the ink in all the layers sharing that
+    profile. Two corners sharing an edge too short for both (a stroke end) get
+    the smaller radius. Layers where the corner is not exposed, or whose
+    profile is sharp, get a tiny support fillet so topology stays shared.
+    Returns per-layer corner dicts, reason counters and exceptions.
     """
     count = len(contours[0].nodes)
+    profiles = list(profile) if isinstance(profile, (list, tuple)) else [profile] * len(contours)
     others = others or [[] for _ in contours]
     reasons = [Counter() for _ in contours]
     exceptions = [[] for _ in contours]
     proposals = []
-    for contour, polygons, stem, counter, errors in zip(contours, geometries, stems, reasons, exceptions):
+    for contour, polygons, stem, layer_profile, counter, errors in zip(
+            contours, geometries, stems, profiles, reasons, exceptions):
         row = []
         for index in range(count):
-            reason, proposal = classify_corner(contour, index, polygons, stem, profile)
+            reason, proposal = classify_corner(contour, index, polygons, stem, layer_profile)
             counter[reason] += 1
             if proposal is None and reason in {"zero_length_construction_edge", "reversing_construction_corner",
                                                "hidden_or_overlapping_construction_corner"}:
                 errors.append({"node": contour.indices[index], "reason": reason})
             row.append(proposal)
         proposals.append(row)
-    stadiums = [stadium_radius(contour, other, stem, profile)
-                for contour, other, stem in zip(contours, others, stems)]
-    if not all(stadiums):
-        stadiums = [None] * len(contours)
+    # Layers sharing a profile share stadium status and radius fractions.
+    rows = {}
+    for k, layer_profile in enumerate(profiles):
+        rows.setdefault(layer_profile, []).append(k)
+    stadiums = [stadium_radius(contour, other, stem, layer_profile)
+                for contour, other, stem, layer_profile in zip(contours, others, stems, profiles)]
+    for members in rows.values():
+        if not all(stadiums[k] for k in members):
+            for k in members:
+                stadiums[k] = None
     corners = [{} for _ in contours]
     turns, radii, trims = {}, [{} for _ in contours], [{} for _ in contours]
     for index in range(count):
@@ -706,7 +717,9 @@ def plan_corners(contours, geometries, stems, profile: Profile = SOFT, others=No
             continue
         turns[index] = sum(proposals[k][index].turn for k in exposed) / len(exposed)
         for k in exposed:
-            radii[k][index] = planned_radius(proposals[k][index], turns[index], stems[k], profile, stadiums[k])
+            if not profiles[k].sharp:
+                radii[k][index] = planned_radius(proposals[k][index], turns[index], stems[k], profiles[k],
+                                                 stadiums[k])
     for k, layer_radii in enumerate(radii):
         for index in sorted(layer_radii):
             following = (index + 1) % count
@@ -717,19 +730,21 @@ def plan_corners(contours, geometries, stems, profile: Profile = SOFT, others=No
                 layer_radii[index] = layer_radii[following] = min(layer_radii[index], layer_radii[following])
         for index, radius in layer_radii.items():
             trims[k][index] = radius * math.tan(proposals[k][index].turn / 2)
-    for index, turn in turns.items():
+    for index in turns:
         exposed = [k for k in range(len(contours)) if index in radii[k]]
-        fraction = 1.0
+        fractions = {}
         for k in exposed:
+            fraction = fractions.get(profiles[k], 1.0)
             fraction = safe_fraction(contours[k], index, radii[k][index], proposals[k][index].turn,
                                      edge_limits(contours[k], index, trims[k]), geometries[k], fraction)
             if fraction <= 0:
                 raise GeometryError(f"Cannot fillet node {contours[k].indices[index]}: "
                                     "new boundary leaves original ink or intersects another edge")
+            fractions[profiles[k]] = fraction
         limits = {k: edge_limits(contours[k], index, trims[k]) for k in exposed}
         angles = {k: proposals[k][index].turn for k in exposed}
-        built = {k: make_corner(contours[k], index, radii[k][index] * fraction, angles[k], *limits[k])
-                 for k in exposed}
+        built = {k: make_corner(contours[k], index, radii[k][index] * fractions[profiles[k]], angles[k],
+                                *limits[k]) for k in exposed}
         if len(exposed) > 1:
             # A moved join keeps to its half of each edge and clear of what the
             # fillet at the edge's other end trims, moved (to its half) or not.
@@ -752,9 +767,9 @@ def plan_corners(contours, geometries, stems, profile: Profile = SOFT, others=No
                 corners[k][index] = built[k]
                 if stadiums[k]:
                     reasons[k]["stadium"] += 1
-                if fraction < 1:
-                    exceptions[k].append({"node": contours[k].indices[index],
-                                          "reason": "local_radius_reduction", "factor": round(fraction, 4)})
+                if fractions[profiles[k]] < 1:
+                    exceptions[k].append({"node": contours[k].indices[index], "reason": "local_radius_reduction",
+                                          "factor": round(fractions[profiles[k]], 4)})
             else:
                 support = support_corner(contours[k], index)
                 if support is not None:
@@ -1576,16 +1591,17 @@ def overshoot(font, context, layer_id):
     return 0.0
 
 
-def round_dots(font, pristine, masters, skip, roundness):
-    """Reshape near-square dots `roundness` of the way from the square (with
-    support-sized corners) to a circle of the same area: an inscribed circle
-    keeps only π/4 of a square, so rounded dots looked light beside the stems.
+def round_dots(font, pristine, masters, skip, profile_of):
+    """Reshape near-square dots by each layer's `profile_of(layer).dots`: 1
+    makes a circle of the same area, since an inscribed circle keeps only π/4
+    of a square and rounded dots looked light beside the stems; 0 keeps the
+    square with support-sized corners (the sharp end of a Roundness axis).
     A circle grows past the square's sides no further than round letters
     overshoot, and closes at most half of GAP_SHARE of the dot's gap to any
     neighbouring ink as drawn or to the side of its advance box, alone and as
     placed in composites (the neighbour may be another growing dot, or the
-    next glyph). Every layer grows by the same share of its equal-area size.
-    Returns the dots replaced."""
+    next glyph). Every round layer grows by the same share of its equal-area
+    size. Returns the dots replaced."""
     context, before = OutlineContext(font), OutlineContext(pristine)
     original = Neighbourhood(pristine, before)
     replaced = 0
@@ -1593,7 +1609,9 @@ def round_dots(font, pristine, masters, skip, roundness):
         if skip(glyph):
             continue
         for group in layer_groups(glyph, font):
-            shapes_wanted = [roundness] * len(group)
+            shapes_wanted = [profile_of(layer).dots for layer in group]
+            if any(value is None for value in shapes_wanted):
+                continue
             geometries = [context.polygons(glyph, layer) for layer in group]
             stems = [layer_stem(layer, masters) for layer in group]
             for path_index in range(len(group[0].paths)):
@@ -1638,13 +1656,105 @@ def round_dots(font, pristine, masters, skip, roundness):
     return replaced
 
 
-def round_font(original, family: Family = FAMILIES["Goeist"], intermediate_weights=False):
+def copy_layer_content(source, target):
+    """Copy what a design layer compiles into `target`: width, outlines,
+    components, anchors and layer data. Glyph objects link back to their
+    font, so whole layers are never deep-copied."""
+    target.width = source.width
+    for key in ("metricLeft", "metricRight", "metricWidth", "vertWidth", "vertOrigin"):
+        setattr(target, key, getattr(source, key))
+    target.userData = copy.deepcopy(dict(source.userData))
+    for shape in source.shapes:
+        if hasattr(shape, "nodes"):
+            path = GSPath()
+            path.closed = shape.closed
+            path.nodes = [GSNode(point(node), type=node.type, smooth=node.smooth) for node in shape.nodes]
+            target.shapes.append(path)
+        else:
+            component = GSComponent(shape.name)
+            component.transform = tuple(shape.transform)
+            component.anchor = shape.anchor
+            component.alignment = shape.alignment
+            target.shapes.append(component)
+    for anchor in source.anchors:
+        target.anchors.append(GSAnchor(anchor.name, Point(*tuple(anchor.position)[:2])))
+
+
+def add_roundness_masters(font, family: Family, masters):
+    """Give the font a Roundness (ROND) axis with a row of masters per
+    `family.roundness` value: the existing masters (and brace layers) become
+    the default row, every other row a copy of their outlines, kerning and
+    metrics. `masters` (measured stems) gains the new master ids. Returns
+    {master id: Profile}."""
+    _, default, _ = family.rond_axis
+    font.axes.append(GSAxis(name="Roundness", tag="ROND"))
+    mappings = font.customParameters["Axis Mappings"]
+    if mappings is not None:
+        mappings["ROND"] = {str(value): value for value, _ in family.roundness}
+        font.customParameters["Axis Mappings"] = mappings
+    for instance in font.instances:
+        instance.axes = list(instance.axes) + [default]
+    originals = list(font.masters)
+    profiles = {}
+    for master in originals:
+        master.axes = list(master.axes) + [default]
+        location = master.customParameters["Axis Location"]
+        if location is not None:
+            master.customParameters["Axis Location"] = location + [{"Axis": "Roundness", "Location": default}]
+        profiles[master.id] = family.profile
+    braces = [(glyph, layer) for glyph in font.glyphs for layer in glyph.layers if layer._is_brace_layer()]
+    for _, layer in braces:
+        layer.attributes["coordinates"] = list(layer._brace_coordinates()) + [default]
+    for value, profile in family.roundness:
+        if value == default:
+            continue
+        for master in originals:
+            copy_master = GSFontMaster()
+            copy_master.id = f"{master.id}-ROND{value}"
+            copy_master.name = f"{master.name} {profile.name.title()}"
+            copy_master.axes = list(master.axes[:-1]) + [value]
+            for parameter in master.customParameters:
+                copy_master.customParameters[parameter.name] = copy.deepcopy(parameter.value)
+            location = master.customParameters["Axis Location"]
+            if location is not None:
+                copy_master.customParameters["Axis Location"] = location[:-1] + [
+                    {"Axis": "Roundness", "Location": value}]
+            font.masters.append(copy_master)  # also gives every glyph an empty layer
+            # Vertical metrics and their overshoots (alignment zones), stems.
+            copy_master.metrics = [copy.copy(value) for value in master.metrics]
+            for key in ("stems", "numbers", "weight", "width", "iconName"):
+                setattr(copy_master, key, copy.copy(getattr(master, key)))
+            if master.id in font.kerningLTR:
+                font.kerningLTR[copy_master.id] = copy.deepcopy(font.kerningLTR[master.id])
+            masters[copy_master.id] = dict(masters[master.id], name=copy_master.name)
+            profiles[copy_master.id] = profile
+            for glyph in font.glyphs:
+                source = glyph.layers[master.id]
+                if source is not None:
+                    copy_layer_content(source, glyph.layers[copy_master.id])
+            for glyph, layer in braces:
+                if layer.associatedMasterId != master.id:
+                    continue
+                brace = GSLayer()
+                brace.layerId = f"{layer.layerId}-ROND{value}"
+                brace.associatedMasterId = copy_master.id
+                brace.name = layer.name
+                brace.attributes["coordinates"] = list(layer._brace_coordinates()[:-1]) + [value]
+                copy_layer_content(layer, brace)
+                glyph.layers.append(brace)
+    return profiles
+
+
+def round_font(original, family: Family = FAMILIES["Goeist"], intermediate_weights=False, roundness=False):
     """Return a deep-copied GSFont plus a machine-readable geometry audit.
 
     With `intermediate_weights`, every named weight between the masters is
     rounded from its own interpolated outline (`add_intermediate_layers`). That
     source is for static instances only: in a variable font the extra masters'
     advance deltas are rounded per region and can move advances by a unit.
+    With `roundness`, the font gains the family's Roundness axis
+    (`add_roundness_masters`), each row rounded with its own profile and every
+    corner planned across all rows, so they interpolate.
     """
     profile = family.profile
     original = copy.deepcopy(original)
@@ -1657,9 +1767,13 @@ def round_font(original, family: Family = FAMILIES["Goeist"], intermediate_weigh
 
     merged, incompatible = merge_overlaps(original, context, skip)
     counts = Counter({"intermediate_layers": intermediate, "merged_overlap_glyphs": len(set(merged))})
-    pristine = copy.deepcopy(original) if profile.dots else None
-    if profile.dots:
-        counts["circular_dots"] = round_dots(original, pristine, masters, skip, profile.dots)
+    row_profiles = add_roundness_masters(original, family, masters) if roundness else {}
+
+    def profile_of(layer):
+        return row_profiles.get(layer.associatedMasterId or layer.layerId, profile)
+
+    pristine = copy.deepcopy(original)
+    counts["circular_dots"] = round_dots(original, pristine, masters, skip, profile_of)
     font = copy.deepcopy(original)
     context = OutlineContext(original)
     report = {
@@ -1667,6 +1781,7 @@ def round_font(original, family: Family = FAMILIES["Goeist"], intermediate_weigh
         "original_family": original.familyName,
         "original_version": f"{original.versionMajor}.{original.versionMinor:03d}",
         "algorithm": "exposed-convex-cubic-fillet-v3", "profile": profile.name,
+        "roundness": {master_id: row.name for master_id, row in row_profiles.items()},
         "flatness": FLATNESS,
         "masters": masters, "glyphs": [], "counts": counts,
         "overlaps_kept": sorted(set(incompatible)),
@@ -1693,7 +1808,8 @@ def round_font(original, family: Family = FAMILIES["Goeist"], intermediate_weigh
                 contours = [Contour(layer.paths[path_index]) for layer in group]
                 others = [geometry[:path_index] + geometry[path_index + 1:] for geometry in geometries]
                 try:
-                    corners, reasons, exceptions = plan_corners(contours, geometries, stems, profile, others)
+                    corners, reasons, exceptions = plan_corners(
+                        contours, geometries, stems, [profile_of(layer) for layer in group], others)
                 except GeometryError as error:
                     raise GeometryError(f"{glyph.name}/{group[0].name}/path {path_index}: {error}") from error
                 selected = set().union(*corners)
@@ -1747,9 +1863,12 @@ def main(argv=None):
     parser.add_argument("--family", default="Goeist", choices=sorted(FAMILIES))
     parser.add_argument("--intermediate-weights", action="store_true",
                         help="Round every named weight from its own outline (static-instance source)")
+    parser.add_argument("--roundness", action="store_true",
+                        help="Add the family's Roundness (ROND) axis (variable-font source)")
     args = parser.parse_args(argv)
     try:
-        font, report = round_font(GSFont(args.source), FAMILIES[args.family], args.intermediate_weights)
+        font, report = round_font(GSFont(args.source), FAMILIES[args.family], args.intermediate_weights,
+                                  args.roundness)
     except GeometryError as error:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps({"status": "failed", "source": str(args.source),

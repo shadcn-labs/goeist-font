@@ -17,6 +17,9 @@ Modifications
   keep their drawn construction.
   Near-square dots become circles of the same area, as far as their gaps allow.
   Acute apexes recede at most 0.15 stem when rounded, so their extremes and spacing stay near the upstream design.
+  Roundness axis (ROND 0-100, default 50) in the [ROND,wght] variable fonts, masters at 0 'sharp', 10 'soft-0.2', 25 'soft-0.5', 50 'soft', 100 'round':
+  0 keeps the upstream corners and square dots (2-unit support fillets only), 100 rounds every exposed corner with 0.52 stem (apexes receding at most 0.35 stem).
+  Advances and kerning do not vary with it. The [wght] variable fonts and the statics are the default design, built without the axis.
 
   Upright: measured stems Thin 32.0, Regular 86.0, Black 196.0 units.
     7182 corners rounded over 2983 design layers, 6 with a locally reduced radius, 5 support fillets for interpolation.

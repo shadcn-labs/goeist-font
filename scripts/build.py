@@ -46,16 +46,21 @@ def build_dir(family: Family) -> Path:
     return ROOT / "build" / family.key
 
 
-def expected_paths(family: Family, prefix: str, css: str | None = None) -> list[Path]:
-    """Every release file for `prefix`; webfonts and stylesheets only with `css`."""
+def expected_paths(family: Family, prefix: str, css: str | None = None, roundness: bool = False) -> list[Path]:
+    """Every release file for `prefix`; webfonts and stylesheets only with `css`;
+    the Roundness variable fonts only with `roundness`."""
     paths = [Path(kind) / f"{prefix}-{style.name}.{kind}"
              for kind in ("ttf", "otf") for style in family.styles]
     variables = [family.variable_stem(prefix, slope) for slope in family.slopes]
+    if roundness:
+        variables += [family.rond_stem(prefix, slope) for slope in family.slopes]
     paths += [Path("variable") / f"{name}.ttf" for name in variables]
     if css:
         paths += [Path("webfonts") / f"{prefix}-{style.name}.woff2" for style in family.styles]
         paths += [Path("webfonts") / f"{name}.woff2" for name in variables]
         paths += [Path("webfonts") / name for name in (f"{css}.css", f"{css}-static.css")]
+        if roundness:
+            paths.append(Path("webfonts") / f"{css}-rond.css")
         paths.append(Path("FONTLOG.txt"))
     return paths
 
@@ -101,6 +106,16 @@ def fontlog(family: Family, reports: list[Path], guard_report: Path | None,
                      " keep their exact upstream outlines.")
     if family.automatic_ligatures:
         lines.append("  The liga feature Glyphs.app derives from `a_b.liga` glyph names is recreated.")
+    if family.roundness:
+        low_r, default_r, high_r = family.rond_axis
+        rows = ", ".join(f"{value} '{row.name}'" for value, row in family.roundness)
+        lines += [f"  Roundness axis (ROND {low_r}-{high_r}, default {default_r}) in the [ROND,wght] variable fonts,"
+                  f" masters at {rows}:",
+                  "  0 keeps the upstream corners and square dots (2-unit support fillets only), 100 rounds every"
+                  f" exposed corner with {family.roundness[-1][1].terminal} stem (apexes receding at most"
+                  f" {family.roundness[-1][1].recession} stem).",
+                  f"  Advances and kerning do not vary with it. The [wght] variable fonts and the statics are"
+                  f" the default design, built without the axis."]
     for slope, path in zip(family.slopes, reports):
         report = json.loads(path.read_text(encoding="utf-8"))
         counts = report["counts"]
@@ -219,13 +234,13 @@ def run(command: list[str], env: dict, cwd: Path = ROOT):
     subprocess.run(command, check=True, cwd=cwd, env=env)
 
 
-def require_exports(directory: Path, family: Family, prefix: str):
-    for relative in expected_paths(family, prefix):
+def require_exports(directory: Path, family: Family, prefix: str, roundness: bool = False):
+    for relative in expected_paths(family, prefix, roundness=roundness):
         path = directory / relative
         if not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError(f"Compiler did not produce required export: {path}")
     for kind in ("ttf", "otf", "variable"):
-        expected = {path.name for path in expected_paths(family, prefix)
+        expected = {path.name for path in expected_paths(family, prefix, roundness=roundness)
                     if path.parts[0] == kind}
         actual = {path.name for path in (directory / kind).glob("*") if path.is_file()}
         if actual != expected:
@@ -295,12 +310,14 @@ def _gftools(config: dict, source_paths: list[Path], env: dict, jobs: int, works
 
 def compile_family(config: dict, source_paths: list[Path], family: Family, prefix: str,
                    family_name: str, env: dict, jobs: int, workspace: Path,
-                   guard_report: Path | None = None, static_sources: list[Path] | None = None) -> Path:
+                   guard_report: Path | None = None, static_sources: list[Path] | None = None,
+                   rond_sources: list[Path] | None = None) -> Path:
     """Compile one family into workspace/fonts.
 
     With `static_sources`, the variable fonts come from `source_paths` and the
     static instances from `static_sources` (the same design with every named
-    weight rounded from its own outline).
+    weight rounded from its own outline). `rond_sources` add the Roundness
+    variable fonts.
     """
     if family.element_shapes:
         # One master, so every static is the master itself with that style's
@@ -315,7 +332,10 @@ def compile_family(config: dict, source_paths: list[Path], family: Family, prefi
         shutil.copytree(variable / "variable", directory / "variable")
         for kind in ("ttf", "otf"):
             shutil.copytree(static / kind, directory / kind)
-        require_exports(directory, family, prefix)
+        if rond_sources:
+            rond = _gftools(config, rond_sources, env, jobs, workspace / "rond", buildStatic=False)
+            shutil.copytree(rond / "variable", directory / "variable", dirs_exist_ok=True)
+        require_exports(directory, family, prefix, bool(rond_sources))
         normalize_static_advances(directory, family, prefix)
     else:
         directory = _gftools(config, source_paths, env, jobs, workspace)
@@ -378,6 +398,17 @@ def webfonts(directory: Path, family: Family):
     (web / static).write_text(
         f"/* Static family: load this OR {variable}, not both. */\n" + "\n".join(static_faces),
         encoding="utf-8")
+    if family.roundness:
+        rond = f"{family.css}-rond.css"
+        low_r, default_r, high_r = family.rond_axis
+        rond_faces = [face(family.name, f"{family.rond_stem(family.key, slope)}.woff2",
+                           f"{low} {high}", "normal" if slope == "upright" else "italic")
+                      for slope in family.slopes]
+        (web / rond).write_text(
+            f"/* Variable family with Roundness: load this OR {variable} OR {static}.\n"
+            f"   Set roundness with font-variation-settings: \"ROND\" {low_r}-{high_r}"
+            f" (default {default_r}). */\n" + "\n".join(rond_faces),
+            encoding="utf-8")
 
 
 def publish(staged: Path, destination: Path, paths: list[Path]):
@@ -424,8 +455,9 @@ def baseline(family: Family, config: dict, state: dict, env: dict, jobs: int, fo
     baseline_config = dict(config)
     baseline_config["familyName"] = family.upstream_name
     baseline_config.pop("version", None)
+    # The baseline is upstream as published: no Roundness fonts.
     baseline_config["stat"] = {name.replace(family.key, family.upstream_key): axes
-                               for name, axes in config["stat"].items()}
+                               for name, axes in config["stat"].items() if "ROND" not in name}
     with tempfile.TemporaryDirectory(prefix="baseline-", dir=build) as temporary:
         staged = compile_family(baseline_config, sources, family, family.upstream_key,
                                 family.upstream_name, env, jobs, Path(temporary))
@@ -437,7 +469,8 @@ def rounded(family: Family, config: dict, state: dict, env: dict, jobs: int, for
     build = build_dir(family)
     destination = ROOT / "fonts" / family.key
     manifest = build / "build-manifest.json"
-    paths = expected_paths(family, family.key, family.css)
+    roundness = bool(family.roundness)
+    paths = expected_paths(family, family.key, family.css, roundness)
     staging = build / "sources"
     sources = [staging / f"{basename.replace(family.upstream_key, family.key, 1)}.glyphs"
                for basename in family.upstream_packages]
@@ -447,7 +480,10 @@ def rounded(family: Family, config: dict, state: dict, env: dict, jobs: int, for
     weighted = not family.element_shapes
     static_sources = [staging / "statics" / source.name for source in sources] if weighted else []
     static_reports = [build / f"rounding-{slope}-statics.json" for slope in family.slopes] if weighted else []
-    extras = sources + reports + static_sources + static_reports
+    # A Roundness family gets a third source per slope for its Roundness variable fonts.
+    rond_sources = [staging / "rond" / source.name for source in sources] if roundness else []
+    rond_reports = [build / f"rounding-{slope}-rond.json" for slope in family.slopes] if roundness else []
+    extras = sources + reports + static_sources + static_reports + rond_sources + rond_reports
     # Written while compiling, after the sources: cached and recorded with them.
     guard_report = build / "collision-guard.json" if family.soft_serif else None
     outputs = extras + ([guard_report] if guard_report else [])
@@ -460,6 +496,8 @@ def rounded(family: Family, config: dict, state: dict, env: dict, jobs: int, for
                  in zip(family.upstream_packages, sources, reports)]
     jobs_list += [(basename, target, report, ["--intermediate-weights"]) for basename, target, report
                   in zip(family.upstream_packages, static_sources, static_reports)]
+    jobs_list += [(basename, target, report, ["--roundness"]) for basename, target, report
+                  in zip(family.upstream_packages, rond_sources, rond_reports)]
     for basename, target, report, flags in jobs_list:
         target.parent.mkdir(parents=True, exist_ok=True)
         run([sys.executable, script, "--family", family.key, "--source",
@@ -468,14 +506,14 @@ def rounded(family: Family, config: dict, state: dict, env: dict, jobs: int, for
     for path in extras:
         if not path.is_file():
             raise RuntimeError(f"Missing source generation artifact: {path}")
-    for source in sources + static_sources:
+    for source in sources + static_sources + rond_sources:
         font = glyphsLib.load(str(source))
         if font.familyName != family.name or (font.versionMajor, font.versionMinor) != FONT_VERSION:
             raise RuntimeError(f"Generated source must declare family {family.name} "
                                f"and version {FONT_VERSION_STRING}: {source}")
     with tempfile.TemporaryDirectory(prefix="rounded-", dir=build) as temporary:
         staged = compile_family(config, sources, family, family.key, family.name, env, jobs, Path(temporary),
-                                guard_report, static_sources)
+                                guard_report, static_sources, rond_sources)
         webfonts(staged, family)
         (staged / "FONTLOG.txt").write_text(fontlog(family, reports, guard_report, static_reports),
                                             encoding="utf-8")

@@ -63,6 +63,12 @@ Load `fonts/Goeist/webfonts/goeist.css`, `fonts/GoeistMono/webfonts/goeist-mono.
 <link rel="stylesheet" href="/fonts/GoeistSerif/webfonts/goeist-serif.css">
 ```
 
+Goeist Sans's Roundness variable fonts load from `goeist-rond.css` (load it instead of `goeist.css`) and take `font-variation-settings: "ROND"` from `0` to `100`.
+
+```html
+<link rel="stylesheet" href="/fonts/Goeist/webfonts/goeist-rond.css">
+```
+
 Goeist Serif's variable font picks its dots with `font-variation-settings: "ELSH" 0` (round), `25` (square), `50` (triangle) or `100` (heart). Its static stylesheet declares each shape as its own family: `Goeist Serif`, `Goeist Serif Square`, `Goeist Serif Triangle` and `Goeist Serif Heart`.
 
 ## Versioning and npm release
@@ -120,6 +126,8 @@ Two optical corrections that keep Geist's spacing:
 Moving geometry outward instead (extending stroke ends to recover the ink a round end removes, moving apexes out by their recession) was tried and dropped: it widens the stroke beside every moved corner, and Geist's kerning has no room for that, so hundreds of tightly kerned pairs collide.
 
 In Goeist Mono, box drawing, block elements and geometric shapes (U+2500–U+25FF) keep their exact upstream geometry: they tile across character cells, and rounding them would break connected lines and blocks in terminals.
+
+**Roundness (Goeist Sans).** `Goeist[ROND,wght].ttf` and its italic add a Roundness axis, as in Allo. `families.py` lists one row of masters per value: `0` `sharp` (zero radii: every exposed corner keeps only a 2-unit support fillet, and dots stay square with support-sized corners), `10` and `25` the `soft` profile scaled to 0.2 and 0.5, `50` `soft` (the default), and `100` `round` (round-nib radii, stadiums, apexes allowed to recede 0.35 stem). `rounding.py --roundness` copies the masters (and brace layers) into each row, then plans every corner across all rows at once, so all rows share points and a corner's radius fraction is shared within a row. The rows at 10 and 25 exist because a fillet's join on a curved terminal turns with its size: with only 0 and 50, joins in 3, 5, g and the circled figures kinked up to 27° in between. Every dot is written as 8 cubic segments whose square and circle forms share one structure. The build rounds this third source per slope and compiles it separately; the `[wght]` variable fonts and the statics come from the usual sources, so the axis leaves them, and their layout tables, as they were. `verify.py` checks that the Roundness fonts keep every advance at every master and shape every probe identically to the `[wght]` fonts at both ends of the axis, and holds them to the sharp-corner and kink gates from ROND 50 up.
 
 Geist Mono's sources contain 69 exported coding-ligature glyphs (`hyphen_greater.liga`, …) but no `liga` feature: Glyphs.app derives it from glyph names at export and glyphsLib cannot. For Goeist Mono, `add_automatic_ligatures` recreates that feature, longest sequence first, identically in the unrounded baseline and the rounded source.
 

@@ -10,7 +10,7 @@
 
 Goeist is a font family created by [Aniket Pawar](https://github.com/Aniket-508) at [Shadcn Labs](https://shadcn-labs.com/font). It is a rounded take on [Geist](https://github.com/vercel/geist-font) by Vercel and Basement Studio.
 
-Goeist Sans keeps Geist's proportions, spacing and OpenType features, and softens every exposed corner and stroke ending. It is designed for interfaces, body copy and display sizes where Geist should feel a little warmer.
+Goeist Sans keeps Geist's proportions, spacing and OpenType features, and softens every exposed corner and stroke ending. It is designed for interfaces, body copy and display sizes where Geist should feel a little warmer. A Roundness axis (`ROND`), as in [Allo](https://github.com/joshpuckett/allo), runs from `0` (Geist's sharp corners) through `50` (the default) to `100` (fully round), in its own variable font (`Goeist[ROND,wght].ttf`, or `goeist/font/sans-rond` on npm).
 
 Goeist Mono is the monospaced partner to Goeist Sans. Every corner is rounded as if drawn with one round tool, so stroke ends, slabs and dots become semicircles while widths stay fixed. It is designed to be used in code editors, terminals and other text-based interfaces, and keeps Geist Mono's coding ligatures.
 
@@ -36,7 +36,7 @@ See the [package README](packages/goeist/README.md) for the App Router, Pages Ro
 
 ### Inspiration
 
-Goeist is drawn from Geist's outlines. [Open Runde](https://github.com/lauridskern/open-runde), [Intern](https://github.com/bvvst/intern) and [Sunghyun Sans](https://github.com/anaclumos/sunghyun-sans) showed how far rounding can go in a sans; Goeist Mono looks to [ABC Diatype Rounded Mono](https://abcdinamo.com/typefaces/diatype-rounded); Goeist Serif looks to ITC Souvenir and the SOFT axis of [Fraunces](https://github.com/undercasetype/Fraunces). Thanks to everyone behind them.
+Goeist is drawn from Geist's outlines. [Open Runde](https://github.com/lauridskern/open-runde), [Intern](https://github.com/bvvst/intern) and [Sunghyun Sans](https://github.com/anaclumos/sunghyun-sans) showed how far rounding can go in a sans, and [Allo](https://github.com/joshpuckett/allo) showed how to let readers choose how far with a Roundness axis; Goeist Mono looks to [ABC Diatype Rounded Mono](https://abcdinamo.com/typefaces/diatype-rounded); Goeist Serif looks to ITC Souvenir and the SOFT axis of [Fraunces](https://github.com/undercasetype/Fraunces). Thanks to everyone behind them.
 
 ## Building
 
