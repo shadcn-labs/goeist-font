@@ -82,3 +82,86 @@ stat:
       values:
         - name: Italic
           value: 1
+  # Roundness (ROND) variable fonts, as in Allo, built from scripts/rounding.py
+  # --roundness sources. Soft (50) is the design of the [wght] fonts above.
+  Goeist[ROND,wght].ttf:
+    - name: Weight
+      tag: wght
+      values:
+        - name: Thin
+          value: 100
+        - name: ExtraLight
+          value: 200
+        - name: Light
+          value: 300
+        - name: Regular
+          value: 400
+          linkedValue: 700
+          flags: 2
+        - name: Medium
+          value: 500
+        - name: SemiBold
+          value: 600
+        - name: Bold
+          value: 700
+        - name: ExtraBold
+          value: 800
+        - name: Black
+          value: 900
+    - name: Roundness
+      tag: ROND
+      values:
+        - name: Sharp
+          value: 0
+        - name: Soft
+          value: 50
+          flags: 2
+        - name: Round
+          value: 100
+    # A STAT style label, not an interpolating fvar axis.
+    - name: Italic
+      tag: ital
+      values:
+        - name: Roman
+          value: 0
+          linkedValue: 1
+          flags: 2
+  Goeist-Italic[ROND,wght].ttf:
+    - name: Weight
+      tag: wght
+      values:
+        - name: Thin
+          value: 100
+        - name: ExtraLight
+          value: 200
+        - name: Light
+          value: 300
+        - name: Regular
+          value: 400
+          linkedValue: 700
+          flags: 2
+        - name: Medium
+          value: 500
+        - name: SemiBold
+          value: 600
+        - name: Bold
+          value: 700
+        - name: ExtraBold
+          value: 800
+        - name: Black
+          value: 900
+    - name: Roundness
+      tag: ROND
+      values:
+        - name: Sharp
+          value: 0
+        - name: Soft
+          value: 50
+          flags: 2
+        - name: Round
+          value: 100
+    - name: Italic
+      tag: ital
+      values:
+        - name: Italic
+          value: 1

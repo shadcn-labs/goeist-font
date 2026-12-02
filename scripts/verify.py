@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import itertools
 import json
 import math
 import sys
@@ -129,7 +130,8 @@ def instance_locations(family):
 def font_key(font, family):
     info = identity(font)
     if info["variable"]:
-        return f"{info['style']}:variable"
+        roundness = any(axis.axisTag == "ROND" for axis in font["fvar"].axes)
+        return f"{info['style']}:{'rond' if roundness else 'variable'}"
     if family.element_shapes:
         return f"{info['style']}:{(name_values(font, 17) or name_values(font, 2))[0]}"
     return f"{info['style']}:{info['weight']}"
@@ -351,7 +353,7 @@ def load_collection(directory, family, *, instances=False, guard=None):
             stripped = strip_recorded_guard(font, path, guard)
             collection[key] = snapshot(font, path)
             collection[key]["guard_pairs"] = stripped
-            if instances and "fvar" in font:
+            if instances and key.endswith(":variable"):
                 for label, location in instance_locations(family):
                     instance = instantiateVariableFont(font, location, inplace=False)
                     try:
@@ -407,35 +409,99 @@ def allowed_glyphs(allowlist, slope):
             if isinstance(entry, str) or slope in entry["slopes"]}
 
 
+def kink_grid(axes, weights_between):
+    """(masters, between) locations for the kink gate: every master of the
+    grid `axes` ({tag: master values}), and at every master of the other axes,
+    `weights_between` along the weight axis and the midpoints between
+    neighbouring masters along any other axis."""
+    tags = list(axes)
+    masters = [dict(zip(tags, values)) for values in itertools.product(*(axes[tag] for tag in tags))]
+    between = []
+    for tag in tags:
+        values = axes[tag]
+        inner = (weights_between if tag == "wght" else [(a + b) / 2 for a, b in zip(values, values[1:])])
+        for master in masters:
+            between += [dict(master, **{tag: value}) for value in inner]
+    return masters, [dict(item) for item in {tuple(sorted(b.items())) for b in between}]
+
+
 def audit_geometry(audit, root, family, allowlist):
     """No exposed convex corner may stay sharp, at the masters, the named
     weights or between them, except allowlisted glyphs; no join smooth at
-    every master may kink between."""
+    every master may kink between. The Roundness fonts are held to the same
+    from the default Roundness up; below it corners approach the upstream
+    ones on purpose."""
     tag, low, default, high = family.axis
-    masters = sorted({low, default, high})
+    weights = sorted({low, default, high})
     between = sorted(set() if family.element_shapes else (
         {style.weight for style in family.styles} | {value for value in INTERMEDIATES if low < value < high})
-        - set(masters))
-    locations = sorted(set(masters) | set(between))
-    for slope in family.slopes:
-        path = Path(root) / "variable" / f"{family.variable_stem(family.key, slope)}.ttf"
+        - set(weights))
+    locations = sorted(set(weights) | set(between))
+    fonts = [(slope, slope, family.variable_stem(family.key, slope), {tag: weights}, [{tag: v} for v in locations])
+             for slope in family.slopes]
+    if family.roundness:
+        values = [value for value, _ in family.roundness]
+        rounded_values = [value for value, _ in family.roundness if value >= family.rond_axis[1]]
+        fonts += [(f"{slope}:rond", slope, family.rond_stem(family.key, slope), {tag: weights, "ROND": values},
+                   [{tag: v, "ROND": r} for v in locations for r in rounded_values])
+                  for slope in family.slopes]
+    for label, slope, stem, grid, samples in fonts:
+        path = Path(root) / "variable" / f"{stem}.ttf"
         if not path.is_file():
-            audit.check(f"geometry:{slope}:sharp-corners", False, "Missing variable font")
+            audit.check(f"geometry:{label}:sharp-corners", False, "Missing variable font")
             continue
         print(f"  Geometry {path.name}", flush=True)
         skip = exact_glyphs(TTFont(path), family) | {".notdef"} | allowed_glyphs(allowlist, slope)
         sharp = {}
-        for value in locations:
-            for name, corners in outlines.sharp_corners(outlines.instance(path, {tag: value}), skip).items():
-                sharp.setdefault(name, {})[str(value)] = corners
-        audit.check(f"geometry:{slope}:sharp-corners", not sharp,
+        for location in samples:
+            for name, corners in outlines.sharp_corners(outlines.instance(path, location), skip).items():
+                sharp.setdefault(name, {})[",".join(f"{k}={v}" for k, v in location.items())] = corners
+        audit.check(f"geometry:{label}:sharp-corners", not sharp,
                     {"threshold_degrees": outlines.SHARP_TURN, "glyphs": len(sharp),
                      "worst": dict(sorted(sharp.items())[:40])})
-        if len(masters) > 1 and between:
-            kinks = outlines.interpolation_kinks(path, tag, masters, between)
-            audit.check(f"geometry:{slope}:interpolation-kinks", not kinks,
+        masters, kink_between = kink_grid({axis: values for axis, values in grid.items() if len(values) > 1}, between)
+        if kink_between:
+            kinks = outlines.interpolation_kinks(path, masters, kink_between)
+            audit.check(f"geometry:{label}:interpolation-kinks", not kinks,
                         {"threshold_degrees": outlines.KINK_DEGREES, "glyphs": len(kinks),
                          "worst": dict(sorted(kinks.items())[:40])})
+
+
+def audit_roundness(audit, root, family):
+    """The Roundness fonts change outlines only: at every Roundness master and
+    named weight, advances match the font without the axis, and at the ends of
+    the axis every shaping probe (substitutions, kerning, marks) gives the same
+    glyphs and positions. Their layout tables are compiled from more masters,
+    so only the shaped result, not the table bytes, is compared."""
+    tag, low, default, high = family.axis
+    for slope in family.slopes:
+        full = Path(root) / "variable" / f"{family.rond_stem(family.key, slope)}.ttf"
+        pinned = Path(root) / "variable" / f"{family.variable_stem(family.key, slope)}.ttf"
+        if not full.is_file() or not pinned.is_file():
+            audit.check(f"roundness:{slope}:present", False, [str(full), str(pinned)])
+            continue
+        with TTFont(full, recalcTimestamp=False) as rond, TTFont(pinned, recalcTimestamp=False) as base:
+            changed = {}
+            for style in (s for s in family.styles if s.slope == slope):
+                location = dict(style.location)
+                expected = base.getGlyphSet(location=location)
+                for value, _ in family.roundness:
+                    glyphs = rond.getGlyphSet(location=dict(location, ROND=value))
+                    moved = [name for name in base.getGlyphOrder()
+                             if round(glyphs[name].width) != round(expected[name].width)]
+                    if moved:
+                        changed[f"{style.name}@ROND={value}"] = moved[:20]
+            audit.check(f"roundness:{slope}:advances", not changed, changed)
+            for weight in sorted({low, default, high}):
+                reference = instantiateVariableFont(base, {tag: weight})
+                wanted = shaping_snapshot(reference, semantic_names(reference))["tests"]
+                for value in family.rond_axis[::2]:
+                    instance = instantiateVariableFont(rond, {tag: weight, "ROND": value})
+                    shaped = shaping_snapshot(instance, semantic_names(instance))["tests"]
+                    differences = sorted(test for test in wanted.keys() | shaped.keys()
+                                         if wanted.get(test, {}).get("sha256") != shaped.get(test, {}).get("sha256"))
+                    audit.check(f"roundness:{slope}:shaping@{tag}={weight},ROND={value}", not differences,
+                                differences[:20])
 
 
 def comparable(data):
@@ -590,7 +656,7 @@ def audit_naming(audit, key, data):
     audit.check(f"naming:{key}:style-bits", bool(bits["fsSelection"] & 1) == italic and
                 bool(bits["macStyle"] & 2) == italic and (bits["italicAngle"] != 0) == italic, bits)
     audit.check(f"naming:{key}:vendor", data["vendor"] == VENDOR_ID, data["vendor"])
-    if suffix != "variable":
+    if suffix not in ("variable", "rond"):
         style = next(s for s in audit.family.styles if style_key(audit.family, s) == key)
         bold = style.weight == 700
         audit.check(f"naming:{key}:bold-link", bool(bits["fsSelection"] & 32) == bold and
@@ -631,7 +697,8 @@ def audit_delivery(audit, root, baseline, guard=None):
         expected = {style_key(family, style) for style in family.styles}
         audit.check(f"delivery:{ext}:styles", set(keys) == expected and len(keys) == len(set(keys)), keys)
     variables = sorted((root / "variable").glob("*.ttf"))
-    audit.check("delivery:variables:count", len(variables) == len(family.slopes), [str(p) for p in variables])
+    variable_count = len(family.slopes) * (2 if family.roundness else 1)
+    audit.check("delivery:variables:count", len(variables) == variable_count, [str(p) for p in variables])
     ttfs = sorted((root / "ttf").glob("*.ttf")) + variables
     expected_web = set()
     for path in ttfs:
@@ -658,7 +725,7 @@ def audit_delivery(audit, root, baseline, guard=None):
             audit.check(f"web:{path.stem}:load", False, str(exc))
     actual_web = {p.name for p in (root / "webfonts").glob("*.woff2")}
     audit.check("delivery:webfonts:count-and-names", expected_web == actual_web and
-                len(actual_web) == len(family.styles) + len(family.slopes),
+                len(actual_web) == len(family.styles) + variable_count,
                 {"expected": sorted(expected_web), "actual": sorted(actual_web)})
 
 
@@ -699,16 +766,22 @@ def main():
         audit_drift(audit, baseline, release)
         expected = {style_key(family, style) for style in family.styles}
         expected |= {f"{slope}:variable" for slope in family.slopes}
-        audit.check("inventory:built", expected.issubset(built["fonts"]),
-                    sorted(expected - set(built["fonts"])))
+        built_expected = expected | ({f"{slope}:rond" for slope in family.slopes} if family.roundness else set())
+        audit.check("inventory:built", built_expected.issubset(built["fonts"]),
+                    sorted(built_expected - set(built["fonts"])))
         audit.check("inventory:source-baseline", expected.issubset(baseline["fonts"]),
                     sorted(expected - set(baseline["fonts"])))
         for key, data in built["fonts"].items():
             if ":instance:" not in key:
                 audit_naming(audit, key, data)
+            tag, low, default, high = family.axis
             if key.endswith(":variable"):
-                tag, low, default, high = family.axis
                 audit.check(f"axes:{key}", data["axes"] == {tag: [low, default, high]}, data["axes"])
+            if key.endswith(":rond"):
+                # No upstream counterpart: audit_roundness compares it with the [wght] font.
+                audit.check(f"axes:{key}", data["axes"] == {tag: [low, default, high],
+                                                            "ROND": list(family.rond_axis)}, data["axes"])
+                continue
             if key in baseline["fonts"]:
                 compare_font(audit, key, baseline["fonts"][key], data)
             else:
@@ -723,6 +796,8 @@ def main():
             if static and instance and (not family.element_shapes or style.name == "Regular"):
                 audit.check(f"instance:{key}:advances", static["advances"] == instance["advances"])
         audit_delivery(audit, args.fonts, baseline, guard)
+        if family.roundness:
+            audit_roundness(audit, args.fonts, family)
         audit_collisions(audit, args.fonts, args.source_baseline)
         corner_allowlist = Path("sources") / family.key / "sharp-corner-allowlist.json"
         audit_geometry(audit, args.fonts, family,

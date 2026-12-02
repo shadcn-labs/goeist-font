@@ -24,6 +24,28 @@ npm install goeist
 
 `GoeistSans` is exported from `goeist/font/sans` and `GoeistMono` from `goeist/font/mono`. Goeist Serif ships a variable entry point (`goeist/font/serif`) and one entry point per variant (e.g. `goeist/font/serif/square`), so you only emit and preload the files you import. All are `NextFontWithVariable` instances. You can learn more by [reading the `next/font` docs](https://nextjs.org/docs/app/building-your-application/optimizing/fonts).
 
+#### Goeist Sans Roundness
+
+Goeist Sans also ships with a Roundness axis (`ROND`), as in [Allo](https://github.com/joshpuckett/allo). It runs from `0` (Geist's sharp corners) through `50` (Goeist as designed, the default) to `100` (every corner fully round). Advances and kerning stay the same at every value. The font with the axis is about twice the size of the standard variable font, so it has its own entry point:
+
+```jsx
+import { GoeistSansRond } from "goeist/font/sans-rond";
+```
+
+```css
+.sharper {
+  font-variation-settings: "ROND" 20;
+}
+```
+
+| Roundness | `ROND` value |
+| --- | --- |
+| Sharp | `0` |
+| Soft (default) | `50` |
+| Round | `100` |
+
+`GoeistSansRond` uses the same `--font-goeist-sans` variable as `GoeistSans`, so load one or the other. Without Next.js, import `goeist/sans-rond.css`.
+
 #### Goeist Serif Variants
 
 Use `GoeistSerif` to load one variable font and select its shape through `ELSH`:
@@ -109,6 +131,7 @@ This is required to fix errors like:
 All Goeist fonts can be used through CSS variables.
 
 - `GoeistSans`: `--font-goeist-sans`
+- `GoeistSansRond`: `--font-goeist-sans`
 - `GoeistMono`: `--font-goeist-mono`
 - `GoeistSerif`: `--font-goeist-serif`
 - `GoeistSerifRegular`: `--font-goeist-serif-regular`

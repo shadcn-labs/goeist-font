@@ -10,7 +10,7 @@ from pathlib import Path
 from glyphsLib import GSFont, load
 from glyphsLib.types import Point
 from glyphsLib.classes import (
-    CURVE, LINE, OFFCURVE, GSAnchor, GSComponent, GSFeature, GSFontMaster,
+    CURVE, LINE, OFFCURVE, GSAnchor, GSAxis, GSComponent, GSFeature, GSFontMaster,
     GSGlyph, GSInstance, GSLayer, GSNode, GSPath,
 )
 
@@ -58,6 +58,7 @@ def source_font():
     font.familyName = "Geist"
     font.versionMajor, font.versionMinor = 1, 900
     font.upm = 1000
+    font.axes = [GSAxis(name="Weight", tag="wght")]
     for name, weight in (("Thin", 100), ("Regular", 400), ("Black", 900)):
         master = GSFontMaster()
         master.id = name
@@ -557,6 +558,40 @@ class OpticalCorrectionTests(unittest.TestCase):
         for layer in rounded.glyphs["squarehole"].layers:
             counter = min(layer.paths, key=lambda path: abs(signed_area(Contour(path).polygon())))
             self.assertTrue(all(node.type == LINE for node in counter.nodes))
+
+    def test_roundness_axis_rows_interpolate_from_sharp_to_round(self):
+        glyph_with(self.font, "period", lambda m: [rectangle(90, 90, 50, 0)])
+        rounded, report = round_font(self.font, roundness=True)
+        rows = [value for value, _ in FAMILIES["Goeist"].roundness]
+        self.assertEqual(sorted({master.axes[1] for master in rounded.masters}), rows)
+        self.assertEqual(len(rounded.masters), 3 * len(rows))
+        self.assertEqual([axis.axisTag for axis in rounded.axes], ["wght", "ROND"])
+        for glyph in rounded.glyphs:
+            layers = [layer for layer in glyph.layers if layer.associatedMasterId == layer.layerId]
+            self.assertEqual(len(layers), len(rounded.masters), glyph.name)
+            self.assertEqual(len({tuple(n.type for p in layer.paths for n in p.nodes) for layer in layers}), 1,
+                             glyph.name)
+            self.assertEqual(len({(layer.width, len(layer.components)) for layer in layers
+                                  if layer.associatedMasterId.startswith("Regular")}), 1, glyph.name)
+
+        def regular(value):
+            master = next(m for m in rounded.masters if m.axes == [400, value])
+            return master.id
+
+        def corner_cut(glyph, value):
+            # How far the H stem's bottom-left fillet trims the bottom edge.
+            layer = rounded.glyphs[glyph].layers[regular(value)]
+            return min(x for x, y in outline_points(layer) if abs(y) < 1e-6)
+
+        self.assertLessEqual(corner_cut("H", 0), 2 + 1e-6)
+        self.assertLess(corner_cut("H", 0), corner_cut("H", 25))
+        self.assertLess(corner_cut("H", 25), corner_cut("H", 50))
+        self.assertLessEqual(corner_cut("H", 50), corner_cut("H", 100) + 1e-6)
+        square = Contour(rounded.glyphs["period"].layers[regular(0)].paths[0])
+        circle = Contour(rounded.glyphs["period"].layers[regular(50)].paths[0])
+        self.assertAlmostEqual(abs(signed_area(square.polygon())), 90 * 90, delta=10)
+        self.assertAlmostEqual(abs(signed_area(circle.polygon())), 90 * 90, delta=90 * 90 * 0.01)
+        self.assertEqual(report["roundness"][regular(0)], "sharp")
 
 
 if __name__ == "__main__":

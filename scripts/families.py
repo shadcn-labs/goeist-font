@@ -4,7 +4,7 @@ Each family owns sources/<key>/, build/<key>/, fonts/<key>/ and out/<key>/.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # Every family's font version (head.fontRevision and name ID 5); npm package
 # versions are managed separately by Changesets in packages/goeist.
@@ -26,12 +26,16 @@ class Profile:
     fraction of the ink thickness measured across the corner, so thin strokes
     round in proportion to themselves rather than to the stem.
 
-    The optical corrections, each off when unset: `dots` turns small square
-    dots that far toward circles of the same area (1: a circle), since an
-    inscribed circle keeps only π/4 of a square; `recession` caps the radius
-    of acute apexes so their rounded tip recedes at most that many stems
-    (allowing more as corners blend toward square), keeping the extremes of
-    A, V, x, `>` and arrowheads, and so their spacing, near Geist's.
+    The optical corrections, each off when unset: `dots` reshapes small
+    square dots, from 0 (square, corners rounded as little as the support
+    fillets elsewhere) to 1 (a circle of the same area); `recession` caps the
+    radius of acute apexes so their rounded tip recedes at most that many
+    stems (allowing more as corners blend toward square), keeping the extremes
+    of A, V, x, `>` and arrowheads, and so their spacing, near Geist's.
+
+    A profile with zero radii is the sharp end of a roundness axis: every
+    exposed corner keeps only a tiny support fillet, so it interpolates with
+    the rounded masters.
     """
     name: str
     terminal: float
@@ -40,6 +44,10 @@ class Profile:
     local: float | None = None
     dots: float | None = None
     recession: float | None = None
+
+    @property
+    def sharp(self):
+        return self.terminal == 0 and self.acute == 0
 
     def acuteness(self, turn: float) -> float:
         """0 for a corner turning up to 95°, 1 from 125°, smooth in between."""
@@ -56,6 +64,22 @@ SOFT = Profile("soft", terminal=0.52, acute=0.22, local=0.5, dots=1.0, recession
 # Goeist Mono: one round tool for every exposed corner, after ABC Diatype
 # Rounded Mono: semicircular terminals and slabs, round dots, rounded apexes.
 ROUND_NIB = Profile("round-nib", terminal=0.52, acute=0.52, stadium=1.5, local=0.5, dots=1.0, recession=0.15)
+# The ends of Goeist Sans's roundness axis: Geist's corners, and the round nib
+# with apexes allowed to recede further, so they read as fully round.
+SHARP = Profile("sharp", terminal=0, acute=0, dots=0.0)
+ROUND = Profile("round", terminal=0.52, acute=0.52, stadium=1.5, local=0.5, dots=1.0, recession=0.35)
+
+
+def scaled(profile: Profile, factor: float) -> Profile:
+    """`profile` with every radius (and the apex recession allowed) scaled by
+    `factor` and dots that far from square to round: the intermediate rows
+    a roundness axis needs, since a fillet's join on a curve turns with its
+    size and two distant masters would interpolate a kink there."""
+    return replace(profile, name=f"{profile.name}-{factor:g}", terminal=profile.terminal * factor,
+                   acute=profile.acute * factor, dots=factor * (profile.dots or 0),
+                   recession=profile.recession * factor if profile.recession else None)
+
+
 # Goeist Serif: circular fillets bounded by the local stroke, after Fraunces'
 # SOFT axis: a third of a stem on stem corners, a half-round on hairlines.
 SOFT_SERIF = Profile("soft-serif", terminal=0.33, acute=0.22, local=0.5)
@@ -115,6 +139,10 @@ class Family:
     # (ELSH) axis that swaps dot glyphs (Geist Serif); otherwise the family
     # has upright and italic variable fonts on a 100-900 weight axis.
     soft_serif: SoftSerif | None = None
+    # Set for a family with a Roundness (ROND) axis, as in Allo: (value,
+    # profile) masters along it. The value whose profile is `profile` is the
+    # default; the variable fonts without ROND are that value pinned.
+    roundness: tuple | None = None
 
     @property
     def element_shapes(self):
@@ -124,6 +152,15 @@ class Family:
     def axis(self):
         """(tag, minimum, default, maximum) of the variable fonts' one axis."""
         return ("ELSH", 0, 0, 100) if self.element_shapes else ("wght", 100, 400, 900)
+
+    @property
+    def rond_axis(self):
+        """(minimum, default, maximum) of the Roundness axis, if any."""
+        if not self.roundness:
+            return None
+        values = [value for value, _ in self.roundness]
+        default = next(value for value, profile in self.roundness if profile == self.profile)
+        return min(values), default, max(values)
 
     @property
     def slopes(self):
@@ -136,6 +173,10 @@ class Family:
 
     def variable_stem(self, prefix, slope="upright"):
         return f"{prefix}{'-Italic' if slope == 'italic' else ''}[{self.axis[0]}]"
+
+    def rond_stem(self, prefix, slope="upright"):
+        """The variable font with the Roundness axis, named as gftools names it."""
+        return f"{prefix}{'-Italic' if slope == 'italic' else ''}[ROND,{self.axis[0]}]"
 
     @property
     def styles(self):
@@ -150,7 +191,13 @@ class Family:
 
 FAMILIES = {
     family.key: family for family in (
-        Family("Goeist", "Goeist", "goeist", "Geist", "Geist", "Geist Sans", SOFT),
+        # Roundness as in Allo: 0 Sharp (Geist's corners), 50 Soft (the
+        # default, Goeist as designed), 100 Round (round nib). The rows at 10
+        # and 25 keep fillet joins on curved terminals from kinking between
+        # sharp and soft.
+        Family("Goeist", "Goeist", "goeist", "Geist", "Geist", "Geist Sans", SOFT,
+               roundness=((0, SHARP), (10, scaled(SOFT, 0.2)), (25, scaled(SOFT, 0.5)), (50, SOFT),
+                          (100, ROUND))),
         # Box drawing and block elements tile across character cells, and
         # geometric shapes are exact pictograms: rounding them breaks
         # connected lines and blocks in terminals.
