@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Build editable Goeist family sources with compatible, stem-relative cubic fillets.
 
-All geometry is computed in source units, without a Glyphs.app filter. Outlines
-are not overlap-removed: winding tests distinguish exposed ink corners from
-construction corners, and original components and interpolation correspondence
-are retained. Fractional coordinates deliberately survive source serialization.
-Fillet radii come from the family's profile in families.py.
+All geometry is computed in source units, without a Glyphs.app filter.
+Overlapping or self-crossing shapes are merged wherever every master merges
+alike; elsewhere winding tests distinguish exposed ink corners from
+construction corners. Components that do not overlap and interpolation
+correspondence are retained. Fractional coordinates deliberately survive
+source serialization. Fillet radii and optical corrections come from the
+family's profile in families.py.
 """
 from __future__ import annotations
 
 import argparse
 import copy
+import itertools
 import json
 import math
 from collections import Counter
@@ -18,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 
+from fontTools.pens.basePen import BasePen
 from glyphsLib import GSFont
 from glyphsLib.classes import CURVE, LINE, OFFCURVE, GSAnchor, GSComponent, GSFeature, GSLayer, GSNode, GSPath
 from glyphsLib.builder.transformations.propagate_anchors import propagate_all_anchors
@@ -151,6 +155,26 @@ class Segment:
                     self.samples[i][0] - self.samples[i - 1][0])
         return 1.0
 
+    def distance(self, parameter):
+        """Arc length from the start to `parameter` (inverse of `parameter`)."""
+        for i in range(1, len(self.samples)):
+            if self.samples[i][0] >= parameter:
+                span = self.samples[i][0] - self.samples[i - 1][0]
+                fraction = (parameter - self.samples[i - 1][0]) / span if span else 0
+                return self.lengths[i - 1] + fraction * (self.lengths[i] - self.lengths[i - 1])
+        return self.length
+
+
+def derivative(points, t):
+    """Direction of travel of a line or cubic at parameter t (unnormalized)."""
+    if len(points) == 2:
+        return sub(points[1], points[0])
+    p0, p1, p2, p3 = points
+    a, b, c = sub(p1, p0), sub(p2, p1), sub(p3, p2)
+    u = 1 - t
+    return (u * u * a[0] + 2 * u * t * b[0] + t * t * c[0],
+            u * u * a[1] + 2 * u * t * b[1] + t * t * c[1])
+
 
 class Contour:
     def __init__(self, path):
@@ -228,16 +252,25 @@ class OutlineContext:
         key = (glyph.name, layer.layerId)
         if key in self.cache:
             return self.cache[key]
+        result = InkGeometry()
+        for polygons, ink in self.members(glyph, layer, stack):
+            result.ink.addPath(ink)
+            result.extend(polygons)
+        self.cache[key] = result
+        return result
+
+    def members(self, glyph, layer, stack=()):
+        """(polygons, ink) of the layer's own paths, then of each component as placed."""
         if glyph.name in stack:
             raise GeometryError(f"Component cycle: {' -> '.join((*stack, glyph.name))}")
-        result = InkGeometry()
+        own, ink = [], pathops.Path()
         # Ink as compiled: glyphsLib erases Glyphs open corners (the crossing
         # loops that cut a terminal or an arrow tip) at export, so a loop corner
         # is not exposed ink and must not be filleted into a visible blob.
-        pen = EraseOpenCornersPen(result.ink.getPen())
+        pen = EraseOpenCornersPen(ink.getPen())
         for path in layer.paths:
             contour = Contour(path)
-            result.append(contour.polygon())
+            own.append(contour.polygon())
             pen.moveTo(contour.segments[0].points[0])
             for segment in contour.segments:
                 if len(segment.points) == 2:
@@ -245,6 +278,7 @@ class OutlineContext:
                 else:
                     pen.curveTo(*segment.points[1:])
             pen.closePath()
+        result = [(own, ink)]
         for component in layer.components:
             base = self.font.glyphs[component.name]
             if base is None:
@@ -255,9 +289,15 @@ class OutlineContext:
             if component.smartComponentValues:
                 raise GeometryError(f"Smart component {component.name} requires interpolation")
             base_geometry = self.polygons(base, base_layer, (*stack, glyph.name))
-            result.ink.addPath(base_geometry.ink.transform(*component.transform))
-            result.extend(transform_polygon(polygon, component.transform) for polygon in base_geometry)
-        self.cache[key] = result
+            ink = base_geometry.ink.transform(*component.transform)
+            polygons = [transform_polygon(polygon, component.transform) for polygon in base_geometry]
+            xx, xy, yx, yy = component.transform[:4]
+            if xx * yy - xy * yx < 0:
+                # A mirrored component runs backwards; compilers flip it back
+                # when they decompose it, so its ink adds to the glyph's.
+                ink.reverse()
+                polygons = [polygon[::-1] for polygon in polygons]
+            result.append((polygons, ink))
         return result
 
 
@@ -301,6 +341,14 @@ class Corner:
     end: float
     curve: tuple
     radius: float
+    support: bool = False
+
+
+@dataclass
+class Proposal:
+    """An exposed convex corner: its turn (radians) and ink thickness across it."""
+    turn: float
+    thickness: float = math.inf
 
 
 def ink_side(polygons, position, direction, probe):
@@ -367,42 +415,118 @@ def classify_corner(contour, index, polygons, stem, profile: Profile = SOFT):
         return "hidden_or_overlapping_construction_corner", None
     if turn * side_in < 0:
         return "concave_ink_join_or_counter", None
-    radius = stem * (profile.terminal if abs(turn) <= math.radians(110) else profile.acute)
-    if profile.local:
-        radius = min(radius, profile.local * local_thickness(polygons, incoming, outgoing, side_in, stem))
-    return "convex", (radius, abs(turn))
+    thickness = local_thickness(polygons, incoming, outgoing, side_in, stem) if profile.local else math.inf
+    return "convex", Proposal(abs(turn), thickness)
 
 
-def convex_polygon_width(contour):
-    """Minimum caliper width of an all-line convex contour, else None.
+def simple_polygon(points):
+    edges = list(zip(points, points[1:] + points[:1]))
+    return not any(proper_intersection(a, b, c, d)
+                   for i, (a, b) in enumerate(edges) for j, (c, d) in enumerate(edges)
+                   if j > i + 1 and not (i == 0 and j == len(edges) - 1))
 
-    Under a round nib such a contour (dot, bar, slash, comma) is a stadium or a
-    circle whose radius is half this width.
-    """
+
+def line_polygon(contour):
+    """On-curve points of an all-line contour without zero-length edges, else None."""
     if any(len(segment.points) != 2 for segment in contour.segments):
         return None
     points = [segment.points[0] for segment in contour.segments if segment.length > EPSILON]
-    edges = [sub(q, p) for p, q in zip(points, points[1:] + points[:1])]
-    turns = [cross(u, v) for u, v in zip(edges, edges[1:] + edges[:1])]
-    if len(edges) < 3 or not (all(t >= -EPSILON for t in turns) or all(t <= EPSILON for t in turns)):
+    return points if len(points) >= 3 else None
+
+
+def signed_area(points):
+    return sum(cross(a, b) for a, b in zip(points, points[1:] + points[:1])) / 2
+
+
+def convex_line_polygon(contour, others):
+    """Points of a simple convex all-line contour with no other contour inside, else None.
+
+    A self-looping outline (L, N or M drawn as one polygon) has turns of one
+    sign too, but its total turning is a multiple of 360°: it is not convex.
+    """
+    points = line_polygon(contour)
+    if points is None:
         return None
+    edges = [sub(q, p) for p, q in zip(points, points[1:] + points[:1])]
+    turns = [math.atan2(cross(u, v), dot(u, v)) for u, v in zip(edges, edges[1:] + edges[:1])]
+    if not (all(t >= -EPSILON for t in turns) or all(t <= EPSILON for t in turns)):
+        return None
+    if abs(abs(sum(turns)) - 2 * math.pi) > math.radians(1) or not simple_polygon(points):
+        return None
+    if any(polygon and winding([points], polygon[0]) for polygon in others):
+        return None
+    return points
+
+
+def caliper_width(points):
+    """Minimum caliper width of a convex polygon."""
+    edges = [sub(q, p) for p, q in zip(points, points[1:] + points[:1])]
     return min(max(abs(cross(unit(edge), sub(point, origin))) for point in points)
-               for origin, edge in zip(points, edges))
+               for origin, edge in zip(points, edges) if math.hypot(*edge) > EPSILON)
 
 
-def make_corner(contour, index, radius, angle, circular=False):
+def stadium_radius(contour, others, stem, profile: Profile):
+    """Under a round nib a simple convex straight contour without a hole (bar,
+    slash, hyphen) is a stadium: radius half its width. Contours wider than
+    2 × `profile.stadium` stems (arrowheads) and framed shapes (⌧, ∆) keep
+    ordinary corners."""
+    if not profile.stadium:
+        return None
+    points = convex_line_polygon(contour, others)
+    if points is None:
+        return None
+    half = caliper_width(points) / 2
+    return half if half <= profile.stadium * stem else None
+
+
+def balanced_trim(line, point, direction, incoming):
+    """Trim on a straight side that makes the fillet to `point` (heading in
+    `direction` away from the corner) symmetric about its tangent crossing."""
+    vertex = line.points[-1] if incoming else line.points[0]
+    along = unit(sub(line.points[-1], line.points[0]))
+    denominator = cross(along, direction)
+    if abs(denominator) < EPSILON:
+        return None
+    offset = sub(point, vertex)
+    # crossing = vertex + s·along = point - u·direction (incoming side), or
+    # point + u·direction (outgoing side, `direction` then points into the corner)
+    s = cross(offset, direction) / denominator
+    u = cross(along, offset) / denominator * (1 if incoming else -1)
+    if u <= EPSILON:
+        return None
+    trim = u - s if incoming else s + u
+    return trim if 0 < trim < line.length else None
+
+
+def make_corner(contour, index, radius, angle, limit_in, limit_out, t_in=None, t_out=None):
+    """Circular fillet of `radius`, shrunk until both trims fit their limits.
+
+    A given `t_in` or `t_out` fixes where the fillet meets that side (see
+    `match_join_directions`); a straight other side then trims so the fillet
+    stays symmetric about its tangent crossing, a curved one the same length.
+    """
     incoming, outgoing = contour.segments[index - 1], contour.segments[index]
-    trim = radius * math.tan(angle / 2)
-    limit_in, limit_out = incoming.length * 0.48, outgoing.length * 0.48
-    if circular:
-        # A round tool leaves circular arcs: shrink the radius until both
-        # trims fit, so short stroke ends become semicircles, not ellipses.
-        trim_in = trim_out = min(trim, limit_in, limit_out)
-        radius = trim_in / math.tan(angle / 2)
-    else:
-        trim_in, trim_out = min(trim, limit_in), min(trim, limit_out)
-    t_in = incoming.parameter(incoming.length - trim_in)
-    t_out = outgoing.parameter(trim_out)
+    trim = min(radius * math.tan(angle / 2), limit_in, limit_out)
+    forced_in, forced_out = t_in is not None, t_out is not None
+    if not forced_in:
+        trim_in = trim
+        if forced_out:
+            trim_in = outgoing.distance(t_out)
+            if len(incoming.points) == 2:
+                q = evaluate(outgoing.points, t_out)
+                trim_in = balanced_trim(incoming, q, unit(derivative(outgoing.points, t_out)), True) or trim_in
+            trim_in = min(trim_in, limit_in)
+        t_in = incoming.parameter(incoming.length - trim_in)
+    if not forced_out:
+        trim_out = trim
+        if forced_in:
+            trim_out = incoming.length - incoming.distance(t_in)
+            if len(outgoing.points) == 2:
+                p = evaluate(incoming.points, t_in)
+                trim_out = balanced_trim(outgoing, p, unit(derivative(incoming.points, t_in)), False) or trim_out
+            trim_out = min(trim_out, limit_out)
+        t_out = outgoing.parameter(trim_out)
+    radius = (incoming.length - incoming.distance(t_in) + outgoing.distance(t_out)) / 2 / math.tan(angle / 2)
     left = section(incoming.points, 0, t_in)
     right = section(outgoing.points, t_out, 1)
     p, q = left[-1], right[0]
@@ -419,6 +543,35 @@ def make_corner(contour, index, radius, angle, circular=False):
     # These handles align exactly with the retained de Casteljau subcurves.
     curve = (p, add(p, a, alpha * distance_a), add(q, b, -alpha * distance_b), q)
     return Corner(t_in, t_out, curve, radius)
+
+
+# A support fillet keeps topology where a corner is rounded only in other
+# layers: long enough to survive integer coordinates, too small to see.
+SUPPORT_TRIM = 2.0
+
+
+def support_corner(contour, index):
+    """A tiny non-degenerate fillet, tangent to both sides (nearly straight
+    where the join is already smooth)."""
+    incoming, outgoing = contour.segments[index - 1], contour.segments[index]
+    trim = min(SUPPORT_TRIM, incoming.length * 0.25, outgoing.length * 0.25)
+    if trim < 0.5:
+        return None
+    a, b = tangent(incoming.points, True), tangent(outgoing.points)
+    angle = math.acos(max(-1, min(1, dot(a, b))))
+    if angle > math.radians(1):
+        try:
+            corner = make_corner(contour, index, math.inf, angle, trim, trim)
+            corner.support = True
+            return corner
+        except GeometryError:
+            pass
+    t_in, t_out = incoming.parameter(incoming.length - trim), outgoing.parameter(trim)
+    left, right = section(incoming.points, 0, t_in), section(outgoing.points, t_out, 1)
+    p, q = left[-1], right[0]
+    third = math.dist(p, q) / 3
+    return Corner(t_in, t_out, (p, add(p, tangent(left, True), third), add(q, tangent(right), -third), q),
+                  0.0, support=True)
 
 
 def proper_intersection(a, b, c, d):
@@ -445,46 +598,275 @@ def safe_corner(corner, contour, index, polygons):
     return True
 
 
-def prepare_corners(contour, polygons, stem, profile: Profile = SOFT):
-    corners, reasons, exceptions = {}, Counter(), []
-    width = convex_polygon_width(contour) if profile.stadium else None
-    stadium = min(width / 2, profile.stadium * stem) if width else None
-    for index in range(len(contour.nodes)):
-        reason, proposal = classify_corner(contour, index, polygons, stem, profile)
-        reasons[reason] += 1
-        if proposal is None:
-            if reason in {"zero_length_construction_edge", "reversing_construction_corner",
-                          "hidden_or_overlapping_construction_corner"}:
-                exceptions.append({"node": contour.indices[index], "reason": reason})
-            continue
-        radius, angle = proposal
-        if stadium:
-            reasons["stadium"] += 1
-            radius = max(radius, stadium)
-        failure = None
-        for attempt in range(9):
-            try:
-                corner = make_corner(contour, index, radius / 2 ** attempt, angle, profile.circular)
-                if safe_corner(corner, contour, index, polygons):
-                    corners[index] = corner
-                    if attempt:
-                        exceptions.append({"node": contour.indices[index],
-                                           "reason": "local_radius_reduction",
-                                           "factor": 2 ** -attempt})
-                    break
-                failure = "new boundary leaves original ink or intersects another edge"
-            except GeometryError as error:
-                failure = str(error)
+def planned_radius(proposal, turn, stem, profile: Profile, stadium=None):
+    """Radius before trim limits: the profile at the corner's shared turn,
+    capped by the apex recession at this layer's own turn (so no master's tip
+    recedes past the limit, however much sharper it is than the mean) and by
+    the local stroke, raised to a stadium's."""
+    radius = stem * profile.factor(math.degrees(turn))
+    weight = profile.acuteness(math.degrees(proposal.turn))
+    if profile.recession and weight > 0:
+        # A circle of radius r in a wedge of interior angle φ meets the
+        # wedge's bisector r(1/sin(φ/2) - 1) short of the apex. The allowed
+        # recession widens toward squarer corners, so the cap never steps.
+        half = (math.pi - proposal.turn) / 2
+        radius = min(radius, profile.recession * stem / weight / (1 / math.sin(half) - 1))
+    if profile.local:
+        radius = min(radius, profile.local * proposal.thickness)
+    if stadium:
+        radius = max(radius, stadium)
+    return radius
+
+
+def safe_fraction(contour, index, radius, angle, limits, polygons, upper):
+    """Largest fraction (<= upper) of `radius` whose fillet stays in the ink."""
+    def fits(fraction):
+        try:
+            return safe_corner(make_corner(contour, index, radius * fraction, angle, *limits),
+                               contour, index, polygons)
+        except GeometryError:
+            return False
+
+    if fits(upper):
+        return upper
+    low, high = 0.0, upper
+    for _ in range(12):
+        middle = (low + high) / 2
+        low, high = (middle, high) if fits(middle) else (low, middle)
+    return low
+
+
+# Two fillets on one edge leave a flat of 4% of it. A flat that would land
+# between half a unit and 3 units grows to 3: on the integer grid it would
+# otherwise snap into a visible step, while a shorter one simply vanishes.
+MIN_FLAT = 3.0
+
+
+def trim_budget(segment):
+    """The most two fillets may trim from one edge together."""
+    flat = segment.length * 0.04
+    if flat > 0.5:
+        flat = max(flat, min(MIN_FLAT, segment.length * 0.5))
+    return segment.length - flat
+
+
+def edge_limits(contour, index, trims):
+    """Trim limits on both edges of corner `index`. An edge rounded at both ends
+    shares its trim budget in proportion to the trims wanted, so a short end
+    between two unequal corners (italic stems, the r ear) gets one radius."""
+    count = len(contour.nodes)
+    limits = []
+    for segment, other in ((contour.segments[index - 1], (index - 1) % count),
+                           (contour.segments[index], (index + 1) % count)):
+        wanted, neighbour, budget = trims[index], trims.get(other), trim_budget(segment)
+        if neighbour is None or other == index:
+            limits.append(budget / 2)
+        elif wanted + neighbour > budget:
+            limits.append(budget * wanted / (wanted + neighbour))
         else:
-            raise GeometryError(f"Cannot fillet node {contour.indices[index]}: {failure}")
+            limits.append(math.inf)
+    return limits
+
+
+def plan_corners(contours, geometries, stems, profile: Profile = SOFT, others=None):
+    """Fillets for one path across compatible layers.
+
+    Each corner gets one radius rule in every layer where it is exposed: the
+    profile at its mean turn, at most `profile.local` of the stroke across the
+    corner in that layer, then the largest fraction of that radius which stays
+    inside the ink in all those layers. Two corners sharing an edge too short
+    for both (a stroke end) get the smaller radius. Layers where the corner is
+    not exposed get a tiny support fillet so topology stays shared. Returns
+    per-layer corner dicts, reason counters and exceptions.
+    """
+    count = len(contours[0].nodes)
+    others = others or [[] for _ in contours]
+    reasons = [Counter() for _ in contours]
+    exceptions = [[] for _ in contours]
+    proposals = []
+    for contour, polygons, stem, counter, errors in zip(contours, geometries, stems, reasons, exceptions):
+        row = []
+        for index in range(count):
+            reason, proposal = classify_corner(contour, index, polygons, stem, profile)
+            counter[reason] += 1
+            if proposal is None and reason in {"zero_length_construction_edge", "reversing_construction_corner",
+                                               "hidden_or_overlapping_construction_corner"}:
+                errors.append({"node": contour.indices[index], "reason": reason})
+            row.append(proposal)
+        proposals.append(row)
+    stadiums = [stadium_radius(contour, other, stem, profile)
+                for contour, other, stem in zip(contours, others, stems)]
+    if not all(stadiums):
+        stadiums = [None] * len(contours)
+    corners = [{} for _ in contours]
+    turns, radii, trims = {}, [{} for _ in contours], [{} for _ in contours]
+    for index in range(count):
+        exposed = [k for k, row in enumerate(proposals) if row[index] is not None]
+        if not exposed:
+            continue
+        turns[index] = sum(proposals[k][index].turn for k in exposed) / len(exposed)
+        for k in exposed:
+            radii[k][index] = planned_radius(proposals[k][index], turns[index], stems[k], profile, stadiums[k])
+    for k, layer_radii in enumerate(radii):
+        for index in sorted(layer_radii):
+            following = (index + 1) % count
+            if following == index or following not in layer_radii:
+                continue
+            wanted = sum(layer_radii[n] * math.tan(proposals[k][n].turn / 2) for n in (index, following))
+            if wanted > trim_budget(contours[k].segments[index]):
+                layer_radii[index] = layer_radii[following] = min(layer_radii[index], layer_radii[following])
+        for index, radius in layer_radii.items():
+            trims[k][index] = radius * math.tan(proposals[k][index].turn / 2)
+    for index, turn in turns.items():
+        exposed = [k for k in range(len(contours)) if index in radii[k]]
+        fraction = 1.0
+        for k in exposed:
+            fraction = safe_fraction(contours[k], index, radii[k][index], proposals[k][index].turn,
+                                     edge_limits(contours[k], index, trims[k]), geometries[k], fraction)
+            if fraction <= 0:
+                raise GeometryError(f"Cannot fillet node {contours[k].indices[index]}: "
+                                    "new boundary leaves original ink or intersects another edge")
+        limits = {k: edge_limits(contours[k], index, trims[k]) for k in exposed}
+        angles = {k: proposals[k][index].turn for k in exposed}
+        built = {k: make_corner(contours[k], index, radii[k][index] * fraction, angles[k], *limits[k])
+                 for k in exposed}
+        if len(exposed) > 1:
+            # A moved join keeps to its half of each edge and clear of what the
+            # fillet at the edge's other end trims, moved (to its half) or not.
+            rooms = {}
+            for k in exposed:
+                room = []
+                for side, segment, other in ((0, contours[k].segments[index - 1], (index - 1) % count),
+                                             (1, contours[k].segments[index], (index + 1) % count)):
+                    used = 0.0
+                    if other in trims[k] and other != index:
+                        used = min(trims[k][other], edge_limits(contours[k], other, trims[k])[1 - side])
+                    room.append(min(limits[k][side], trim_budget(segment) / 2, trim_budget(segment) - used))
+                rooms[k] = tuple(room)
+            matched = match_join_directions(contours, index, built, rooms, angles, geometries)
+            if matched:
+                built = matched
+                reasons[exposed[0]]["matched_join_directions"] += 1
+        for k in range(len(contours)):
+            if k in exposed:
+                corners[k][index] = built[k]
+                if stadiums[k]:
+                    reasons[k]["stadium"] += 1
+                if fraction < 1:
+                    exceptions[k].append({"node": contours[k].indices[index],
+                                          "reason": "local_radius_reduction", "factor": round(fraction, 4)})
+            else:
+                support = support_corner(contours[k], index)
+                if support is not None:
+                    corners[k][index] = support
+                    reasons[k]["support_fillet"] += 1
     return corners, reasons, exceptions
+
+
+def direction_parameter(segment, target, low, high):
+    """Parameter in [low, high] where `segment` runs in direction `target`, or None."""
+    def side(t):
+        return cross(target, derivative(segment.points, t))
+
+    a, b = side(low), side(high)
+    if a * b > 0:
+        return None
+    for _ in range(48):
+        middle = (low + high) / 2
+        if side(middle) * a > 0:
+            low = middle
+        else:
+            high = middle
+    t = (low + high) / 2
+    return t if dot(target, derivative(segment.points, t)) > 0 else None
+
+
+def match_join_directions(contours, index, corners, rooms, angles, geometries):
+    """Where a fillet meets a curve whose direction at the join differs between
+    layers, move each layer's join along its curve to one shared direction.
+
+    An interpolated smooth join stays smooth only if its handles keep one length
+    ratio in every master, or one direction. Curved terminals (S, g, 3, ?)
+    change their ratios so much between Thin and Black that no handle length
+    can match them; a shared direction keeps the join smooth at every weight.
+    The shared direction is the one nearest the layers' mean at which every
+    layer's fillet still fits inside its ink, keeps at least half its radius
+    and stays balanced (neither handle under a quarter of the other). Where
+    no direction suits every layer, each layer takes the direction nearest the
+    mean that suits it, which narrows the spread and so the kink. `rooms` holds
+    each layer's longest trims (in, out). Returns new corners for every layer,
+    or None.
+    """
+    layers = list(corners)
+    sides = []
+    for side, offset in (("t_in", -1), ("t_out", 0)):
+        segments = {k: contours[k].segments[index + offset] for k in layers}
+        if any(len(segment.points) != 4 for segment in segments.values()):
+            continue
+        directions = [unit(derivative(segments[k].points, getattr(corners[k], "start" if offset else "end")))
+                      for k in layers]
+        if all(abs(cross(directions[0], d)) < 1e-4 and dot(directions[0], d) > 0 for d in directions):
+            continue
+        mean = math.atan2(sum(d[1] for d in directions), sum(d[0] for d in directions))
+        spread = [math.remainder(math.atan2(d[1], d[0]) - mean, math.tau) for d in directions]
+        steps = range(math.floor(math.degrees(min(spread))), math.ceil(math.degrees(max(spread))) + 1)
+        candidates = sorted((math.radians(step) for step in steps), key=abs)
+        sides.append((offset, segments, [mean + c for c in candidates]))
+    if not sides:
+        return None
+
+    def attempt(k, rank):
+        forced = {}
+        for offset, segments, targets in sides:
+            target = targets[min(rank, len(targets) - 1)]
+            segment = segments[k]
+            reach = min(rooms[k][0 if offset else 1], trim_budget(segment))
+            low, high = ((segment.parameter(segment.length - reach), 1 - 1e-6) if offset
+                         else (1e-6, segment.parameter(reach)))
+            t = direction_parameter(segment, (math.cos(target), math.sin(target)), low, high)
+            if t is None:
+                return None
+            forced["t_in" if offset else "t_out"] = t
+        try:
+            corner = make_corner(contours[k], index, corners[k].radius, angles[k], *rooms[k], **forced)
+        except GeometryError:
+            return None
+        handles = math.dist(corner.curve[0], corner.curve[1]), math.dist(corner.curve[2], corner.curve[3])
+        if (corner.radius < 0.5 * corners[k].radius or min(handles) < 0.25 * max(handles)
+                or not safe_corner(corner, contours[k], index, geometries[k])):
+            return None
+        return corner
+
+    ranks = range(max(len(targets) for *_, targets in sides))
+    tried = {}
+    for rank in ranks:
+        row = {}
+        for k in layers:
+            row[k] = tried[k, rank] = attempt(k, rank)
+            if row[k] is None:
+                break
+        else:
+            return row
+    nearest = {}
+    for k in layers:
+        nearest[k] = next((corner for rank in ranks
+                           for corner in [tried[k, rank] if (k, rank) in tried else attempt(k, rank)] if corner),
+                          corners[k])
+    return nearest if any(nearest[k] is not corners[k] for k in layers) else None
+
+
+def prepare_corners(contour, polygons, stem, profile: Profile = SOFT):
+    """`plan_corners` for a single layer."""
+    corners, reasons, exceptions = plan_corners([contour], [polygons], [stem], profile)
+    return corners[0], reasons[0], exceptions[0]
 
 
 def write_contour(contour, selected, corners):
     """Same selected on-curve indices means the same topology in every master.
 
-    A hidden, smooth or tangent counterpart receives a zero-length compatible
-    cubic, not a moved point. The explicit report records these support nodes.
+    A layer whose corner is rounded only elsewhere normally carries a tiny
+    support fillet (`support_corner`); where even that cannot fit it receives a
+    zero-length compatible cubic, not a moved point.
     Returns [(node index, handle index, opposite index)] for both ends of every
     selected fillet: the join node, the fillet handle beside it, and the point
     on the retained side that sets the join's tangent.
@@ -784,6 +1166,478 @@ def add_intermediate_layers(font, weights=INTERMEDIATE_WEIGHTS):
     return added
 
 
+def layer_groups(glyph, font):
+    """Design layers grouped by shape signature: each group shares topology.
+
+    Special alternate layers may have genuinely different topology. The masters
+    must agree: no reordering can manufacture compatibility for an incompatible
+    upstream design; that needs an explicit source correction.
+    """
+    groups = {}
+    for layer in design_layers(glyph, font):
+        signature = tuple(
+            ("path", shape.closed, tuple(n.type for n in shape.nodes))
+            if hasattr(shape, "nodes") else ("component", shape.name)
+            for shape in layer.shapes)
+        groups.setdefault(signature, []).append(layer)
+    master_ids = {master.id for master in font.masters}
+    if sum(any(layer.layerId in master_ids for layer in group) for group in groups.values()) > 1:
+        raise GeometryError(f"{glyph.name}: original master shape topology is incompatible")
+    return list(groups.values())
+
+
+class CubicRecorder(BasePen):
+    """Records outlines as moveTo/lineTo/curveTo/closePath; quadratics become cubics."""
+
+    def __init__(self):
+        super().__init__(None)
+        self.value = []
+
+    def _moveTo(self, point):
+        self.value.append(("moveTo", (point,)))
+
+    def _lineTo(self, point):
+        self.value.append(("lineTo", (point,)))
+
+    def _curveToOne(self, a, b, c):
+        self.value.append(("curveTo", (a, b, c)))
+
+    def _closePath(self):
+        self.value.append(("closePath", ()))
+
+
+def collinear(u, v, tolerance=0.02):
+    """Same direction within `tolerance` radians."""
+    lu, lv = math.hypot(*u), math.hypot(*v)
+    return lu > 1e-9 and lv > 1e-9 and dot(u, v) > 0 and abs(cross(u, v)) < tolerance * lu * lv
+
+
+def smooth_join(previous, position, following):
+    return collinear(sub(position, previous), sub(following, position), 1e-3)
+
+
+def clean_contour(items, tolerance=1.5):
+    """Drop the sub-unit segments and split lines that skia leaves at crossings.
+
+    `items` is one closed contour as segments (each a list of (point, type),
+    ending on its on-curve point; each starts where the previous ends). A
+    segment whose points all lie within `tolerance` of its start is removed,
+    and consecutive collinear lines merge, so a corner cut into slivers becomes
+    one corner again.
+    """
+    changed = True
+    while changed and len(items) > 3:
+        changed = False
+        for index, item in enumerate(items):
+            start = items[index - 1][-1][0]
+            if all(math.dist(start, point) < tolerance for point, _ in item):
+                end = item[-1][0]
+                del items[index]
+                # Keep the contour closed: the previous segment now ends here.
+                previous = items[index - 1]
+                previous[-1] = (end, previous[-1][1])
+                if len(previous) == 3:
+                    previous[1] = (add(previous[1][0], sub(end, start)), OFFCURVE)
+                changed = True
+                break
+            following = items[(index + 1) % len(items)]
+            if len(item) == 1 and len(following) == 1:
+                a, b, c = start, item[0][0], following[0][0]
+                if collinear(sub(b, a), sub(c, b), 1e-3):
+                    del items[index]
+                    changed = True
+                    break
+            # A stub of line continuing a curve's tangent joins that curve.
+            if len(item) == 1 and math.dist(start, item[0][0]) < 4:
+                end = item[0][0]
+                handle = next((p for p, _ in following[:2] if math.dist(p, end) > 1e-6), None) \
+                    if len(following) == 3 else None
+                previous = items[index - 1]
+                before = next((p for p, _ in reversed(previous[:2]) if math.dist(p, start) > 1e-6), None) \
+                    if len(previous) == 3 else None
+                if handle and collinear(sub(end, start), sub(handle, end)):
+                    del items[index]
+                    changed = True
+                    break
+                if before and collinear(sub(start, before), sub(end, start)):
+                    previous[1] = (add(previous[1][0], sub(end, start)), OFFCURVE)
+                    previous[2] = (end, previous[2][1])
+                    del items[index]
+                    changed = True
+                    break
+    return items
+
+
+def union_contours(ink):
+    """The nonzero union of a pathops path as cleaned contours of segments."""
+    recording = CubicRecorder()
+    pathops.simplify(ink, clockwise=False).draw(recording)
+    contours = []
+    for operator, points in recording.value:
+        if operator == "moveTo":
+            start, items = points[0], []
+        elif operator == "lineTo":
+            items.append([(points[0], LINE)])
+        elif operator == "curveTo":
+            items.append([(points[0], OFFCURVE), (points[1], OFFCURVE), (points[2], CURVE)])
+        else:
+            if not items or math.dist(items[-1][-1][0], start) > 1e-9:
+                items.append([(start, LINE)])
+            contours.append(clean_contour(items))
+    return contours
+
+
+def items_path(items):
+    """A closed GSPath from segments; joins between collinear handles are smooth."""
+    flat = [node for item in items for node in item]
+    nodes = []
+    for index, (position, kind) in enumerate(flat):
+        before, after = flat[index - 1], flat[(index + 1) % len(flat)]
+        smooth = (kind != OFFCURVE and OFFCURVE in (before[1], after[1])
+                  and smooth_join(before[0], position, after[0]))
+        nodes.append(GSNode(position, type=kind, smooth=smooth))
+    path = GSPath()
+    path.closed = True
+    path.nodes = nodes
+    return path
+
+
+def overlapping_members(members):
+    """Indices of a layer's `OutlineContext.members` that take part in an
+    overlap: shapes whose filled areas intersect, and the layer's own paths
+    where they overlap each other or a path crosses itself (Geist Mono's L and
+    N, some arrows), so the outline a user sees is not the outline as drawn."""
+    found = set()
+    own_polygons, own_ink = members[0]
+    evenodd = pathops.Path()
+    evenodd.addPath(own_ink)
+    evenodd.fillType = pathops.FillType.EVEN_ODD
+    if (pathops.simplify(own_ink).area - pathops.simplify(evenodd).area > 0.5
+            or any(not simple_polygon(polygon) for polygon in own_polygons)):
+        found.add(0)
+    filled_areas = [pathops.simplify(ink) for _, ink in members]
+    for i, j in itertools.combinations(range(len(members)), 2):
+        if pathops.op(filled_areas[i], filled_areas[j], pathops.PathOp.INTERSECTION).area > 0.5:
+            found |= {i, j}
+    return found
+
+
+def align_unions(unions):
+    """Reorder and restart every layer's union contours to match the first
+    layer's, or None if their segment structure differs anywhere."""
+    reference = unions[0]
+    aligned = [reference]
+    for other in unions[1:]:
+        if len(other) != len(reference):
+            return None
+        used, ordered = set(), []
+        for items in reference:
+            kinds = [len(item) for item in items]
+            best = None
+            for j, candidate in enumerate(other):
+                if j in used or len(candidate) != len(items):
+                    continue
+                candidate_kinds = [len(item) for item in candidate]
+                for shift in range(len(candidate)):
+                    if candidate_kinds[shift:] + candidate_kinds[:shift] != kinds:
+                        continue
+                    rotated = candidate[shift:] + candidate[:shift]
+                    cost = sum(math.dist(a[-1][0], b[-1][0]) for a, b in zip(items, rotated))
+                    if best is None or cost < best[0]:
+                        best = (cost, j, rotated)
+            if best is None:
+                return None
+            used.add(best[1])
+            ordered.append(best[2])
+        aligned.append(ordered)
+    return aligned
+
+
+def merge_overlaps(font, context, skip):
+    """Replace overlapping shapes by their union wherever every layer of a group
+    yields the same union structure, so exposure is judged on the merged ink.
+
+    Hidden construction then disappears, and corners where one shape crosses
+    or uncovers another (Cyrillic descenders, ogoneks, ™) become ordinary
+    outline corners. Bases merge before the composites that place them, so a
+    composite is decomposed only where its own components overlap; their
+    anchors are made explicit first. Returns (merged, incompatible) glyph
+    names; incompatible glyphs keep their shapes.
+    """
+    propagate_all_anchors(font)
+    order, seen = [], set()
+
+    def visit(glyph):
+        if glyph.name in seen:
+            return
+        seen.add(glyph.name)
+        for layer in glyph.layers:
+            for component in layer.components:
+                base = font.glyphs[component.name]
+                if base is not None:
+                    visit(base)
+        order.append(glyph)
+
+    for glyph in font.glyphs:
+        visit(glyph)
+    merged, incompatible = [], []
+    for glyph in order:
+        if skip(glyph):
+            continue
+        for group in layer_groups(glyph, font):
+            members = [context.members(glyph, layer) for layer in group]
+            # Merge the same shapes in every layer, so they still correspond.
+            taking = set().union(*(overlapping_members(layer_members) for layer_members in members))
+            if not taking:
+                continue
+            unions = []
+            for layer_members in members:
+                ink = pathops.Path()
+                for index in sorted(taking):
+                    ink.addPath(layer_members[index][1])
+                unions.append(union_contours(ink))
+            aligned = align_unions(unions)
+            if aligned is None:
+                incompatible.append(glyph.name)
+                continue
+            for layer, contours in zip(group, aligned):
+                # Shapes outside the overlap (an accent over a merged base) stay as drawn.
+                removed = (list(layer.paths) if 0 in taking else []) + [
+                    component for index, component in enumerate(layer.components, 1) if index in taking]
+                for shape in removed:
+                    layer.shapes.remove(shape)
+                for items in contours:
+                    layer.shapes.append(items_path(items))
+                context.cache.pop((glyph.name, layer.layerId), None)
+            merged.append(glyph.name)
+    return merged, incompatible
+
+
+def invert(matrix):
+    xx, xy, yx, yy, dx, dy = matrix
+    determinant = xx * yy - xy * yx
+    a, b, c, d = yy / determinant, -xy / determinant, -yx / determinant, xx / determinant
+    return a, b, c, d, -(a * dx + c * dy), -(b * dx + d * dy)
+
+
+class Neighbourhood:
+    """Ink beside a glyph's shape in its own coordinates: the glyph's other
+    shapes, and the other shapes of every composite that places it (the dot
+    over idotless, the period under exclam), through nested composites."""
+
+    def __init__(self, font, context):
+        self.font, self.context = font, context
+        self.users = {}
+        for glyph in font.glyphs:
+            for layer in glyph.layers:
+                for component in layer.components:
+                    self.users.setdefault(component.name, set()).add(glyph.name)
+
+    def own(self, glyph, layer, path=None, component=None):
+        geometry = self.context.polygons(glyph, layer)
+        result = [polygon for index, polygon in enumerate(geometry[:len(layer.paths)]) if index != path]
+        for index, shape in enumerate(layer.components):
+            if index == component:
+                continue
+            base = self.font.glyphs[shape.name]
+            base_layer = base.layers[layer.layerId] or base.layers[layer.associatedMasterId]
+            result.extend(transform_polygon(polygon, shape.transform)
+                          for polygon in self.context.polygons(base, base_layer))
+        return result
+
+    def placed(self, glyph, layer_id, depth=0, edges=False):
+        result = []
+        if depth > 4:
+            return result
+        for name in sorted(self.users.get(glyph.name, ())):
+            composite = self.font.glyphs[name]
+            layer = composite.layers[layer_id]
+            if layer is None:
+                continue
+            for index, component in enumerate(layer.components):
+                if component.name != glyph.name:
+                    continue
+                inverse = invert(component.transform)
+                beside = self.own(composite, layer, component=index) + self.placed(composite, layer_id, depth + 1, edges)
+                if edges:
+                    beside += advance_edges(layer)
+                result.extend(transform_polygon(polygon, inverse) for polygon in beside)
+        return result
+
+    def around(self, glyph, layer, path, edges=False):
+        """With `edges`, the advance box's sides count as ink too: the space a
+        glyph keeps from its neighbours, as placed alone and in composites."""
+        return (self.own(glyph, layer, path=path) + self.placed(glyph, layer.layerId, edges=edges)
+                + (advance_edges(layer) if edges else []))
+
+
+def advance_edges(layer):
+    """The left and right sides of a layer's advance box, as two-point polygons."""
+    return [[(x, -10000.0), (x, 10000.0)] for x in (0.0, float(layer.width))]
+
+
+# A dot may close at most half this share of its gap to other ink (the other
+# half is left to the neighbour, which may be a growing dot too).
+GAP_SHARE = 0.25
+
+
+def dot_polygon(contour, others, stem):
+    """Points of a near-square straight dot (period, tittle), else None."""
+    points = convex_line_polygon(contour, others)
+    if points is None or len(points) != 4:
+        return None
+    sides = [math.dist(a, b) for a, b in zip(points, points[1:] + points[:1])]
+    edges = [sub(q, p) for p, q in zip(points, points[1:] + points[:1])]
+    turns = [math.degrees(abs(math.atan2(cross(u, v), dot(u, v)))) for u, v in zip(edges, edges[1:] + edges[:1])]
+    if max(sides) > 1.35 * min(sides) or any(abs(turn - 90) > 25 for turn in turns):
+        return None
+    return points if caliper_width(points) <= 3 * stem else None
+
+
+def segment_distance(p, a, b):
+    edge = sub(b, a)
+    length = dot(edge, edge)
+    t = max(0.0, min(1.0, dot(sub(p, a), edge) / length)) if length > EPSILON else 0.0
+    return math.dist(p, add(a, edge, t))
+
+
+def polygon_distance(points, polygons):
+    """Least distance from any of `points` to any edge of `polygons`."""
+    return min((segment_distance(p, a, b) for polygon in polygons
+                for a, b in zip(polygon, polygon[1:] + polygon[:1]) for p in points), default=math.inf)
+
+
+def polyline_distance(point, line):
+    """Least distance from `point` to an open polyline."""
+    return min((segment_distance(point, a, b) for a, b in zip(line, line[1:])), default=math.inf)
+
+
+def arc_handle(angle):
+    """Cubic handle length per unit radius for a circular arc of `angle` radians."""
+    return 4 / 3 * math.tan(angle / 4)
+
+
+def dot_points(points, center, radius, round_dot, orientation):
+    """The 8-segment dot of `dot_path` as a flat list of points (off, off, on)."""
+    count = len(points)
+    junctions = []
+    if round_dot:
+        angles = [math.atan2(p[1] - center[1], p[0] - center[0]) for p in points]
+        gaps = [abs(math.remainder(angles[(i + 1) % count] - angles[i], math.tau)) for i in range(count)]
+        for i in range(count):
+            before, after = angles[i] - orientation * gaps[i - 1] / 4, angles[i] + orientation * gaps[i] / 4
+            junctions.append(tuple(add(center, (math.cos(a), math.sin(a)), radius) for a in (before, after)))
+    else:
+        for i in range(count):
+            p, previous, following = points[i], points[i - 1], points[(i + 1) % count]
+            junctions.append((add(p, unit(sub(previous, p)), SUPPORT_TRIM), add(p, unit(sub(following, p)), SUPPORT_TRIM)))
+    result = []
+    for i in range(count):
+        (a, b), (next_a, _) = junctions[i], junctions[(i + 1) % count]
+        if round_dot:
+            for start, end in ((a, b), (b, next_a)):
+                sweep = abs(math.remainder(math.atan2(end[1] - center[1], end[0] - center[0])
+                                           - math.atan2(start[1] - center[1], start[0] - center[0]), math.tau))
+                tangent_start = unit((-(start[1] - center[1]) * orientation, (start[0] - center[0]) * orientation))
+                tangent_end = unit((-(end[1] - center[1]) * orientation, (end[0] - center[0]) * orientation))
+                handle = arc_handle(sweep) * radius
+                result += [add(start, tangent_start, handle), add(end, tangent_end, -handle), end]
+        else:
+            corner = points[i]
+            u, v = unit(sub(corner, a)), unit(sub(b, corner))
+            turn = math.acos(max(-1.0, min(1.0, dot(u, v))))
+            handle = arc_handle(turn) / math.tan(turn / 2) * SUPPORT_TRIM
+            result += [add(a, u, handle), add(b, v, -handle), b,
+                       lerp(b, next_a, 1 / 3), lerp(b, next_a, 2 / 3), next_a]
+    return result
+
+
+def dot_path(path, points, center, radius, roundness, orientation):
+    """Write a dot as 8 cubic segments: at each polygon corner a corner piece,
+    between corners a side piece. Roundness 1 gives a circle of `radius`
+    (corner and side pieces are arcs, joined at a quarter of the angle between
+    corners); 0 gives the polygon with each corner rounded by SUPPORT_TRIM,
+    sides straight; values between blend the two. One structure for all, so
+    they interpolate."""
+    square = dot_points(points, center, radius, False, orientation)
+    circle = dot_points(points, center, radius, True, orientation)
+    positions = [lerp(p, q, roundness) for p, q in zip(square, circle)]
+    path.nodes = [GSNode(p, type=CURVE if index % 3 == 2 else OFFCURVE, smooth=index % 3 == 2)
+                  for index, p in enumerate(positions)]
+
+
+def overshoot(font, context, layer_id):
+    """How far round letters overshoot the baseline in this layer (o, else O)."""
+    for name in ("o", "O"):
+        glyph = font.glyphs[name]
+        layer = glyph.layers[layer_id] if glyph is not None else None
+        if layer is not None:
+            return max(0.0, -min(y for polygon in context.polygons(glyph, layer) for _, y in polygon))
+    return 0.0
+
+
+def round_dots(font, pristine, masters, skip, roundness):
+    """Reshape near-square dots `roundness` of the way from the square (with
+    support-sized corners) to a circle of the same area: an inscribed circle
+    keeps only π/4 of a square, so rounded dots looked light beside the stems.
+    A circle grows past the square's sides no further than round letters
+    overshoot, and closes at most half of GAP_SHARE of the dot's gap to any
+    neighbouring ink as drawn or to the side of its advance box, alone and as
+    placed in composites (the neighbour may be another growing dot, or the
+    next glyph). Every layer grows by the same share of its equal-area size.
+    Returns the dots replaced."""
+    context, before = OutlineContext(font), OutlineContext(pristine)
+    original = Neighbourhood(pristine, before)
+    replaced = 0
+    for glyph in font.glyphs:
+        if skip(glyph):
+            continue
+        for group in layer_groups(glyph, font):
+            shapes_wanted = [roundness] * len(group)
+            geometries = [context.polygons(glyph, layer) for layer in group]
+            stems = [layer_stem(layer, masters) for layer in group]
+            for path_index in range(len(group[0].paths)):
+                contours = [Contour(layer.paths[path_index]) for layer in group]
+                shapes = [dot_polygon(contour, geometry[:path_index] + geometry[path_index + 1:], stem)
+                          for contour, geometry, stem in zip(contours, geometries, stems)]
+                if not all(shapes):
+                    continue
+                rows, growth, fits = [], 1.0, True
+                for layer, points, roundness, geometry in zip(group, shapes, shapes_wanted, geometries):
+                    area = signed_area(points)
+                    edges = list(zip(points, points[1:] + points[:1]))
+                    center = (sum(cross(a, b) * (a[0] + b[0]) for a, b in edges) / (6 * area),
+                              sum(cross(a, b) * (a[1] + b[1]) for a, b in edges) / (6 * area))
+                    inner, equal = caliper_width(points) / 2, math.sqrt(abs(area) / math.pi)
+                    # A square counter (a hole) is not a dot.
+                    fits = fits and geometry.ink.contains(center)
+                    if roundness:
+                        allowed = inner + overshoot(pristine, before, layer.layerId)
+                        clear = math.inf
+                        pristine_glyph = pristine.glyphs[glyph.name]
+                        for polygon in original.around(pristine_glyph, pristine_glyph.layers[layer.layerId],
+                                                       path_index, edges=True):
+                            gap = polygon_distance(points, [polygon])
+                            room = polygon_distance([center], [polygon]) - (1 - GAP_SHARE / 2) * gap
+                            allowed = min(allowed, room)
+                            if len(polygon) > 2:  # ink, not a side of the advance box
+                                clear = min(clear, room)
+                        # Even the smallest circle would close too much of the gap to other ink:
+                        # keep the square. An advance side only limits growth (an italic dot
+                        # may already reach past it, into the sidebearing).
+                        fits = fits and clear >= inner
+                        if equal > inner:
+                            growth = min(growth, max(0.0, (allowed - inner) / (equal - inner)))
+                    rows.append((points, center, inner, equal, math.copysign(1, area), roundness))
+                if not fits:
+                    continue
+                for layer, (points, center, inner, equal, orientation, roundness) in zip(group, rows):
+                    dot_path(layer.paths[path_index], points, center, inner + growth * max(0.0, equal - inner),
+                             roundness, orientation)
+                replaced += 1
+    return replaced
+
+
 def round_font(original, family: Family = FAMILIES["Goeist"], intermediate_weights=False):
     """Return a deep-copied GSFont plus a machine-readable geometry audit.
 
@@ -792,93 +1646,78 @@ def round_font(original, family: Family = FAMILIES["Goeist"], intermediate_weigh
     source is for static instances only: in a variable font the extra masters'
     advance deltas are rounded per region and can move advances by a unit.
     """
+    profile = family.profile
     original = copy.deepcopy(original)
     intermediate = add_intermediate_layers(original) if intermediate_weights else 0
+    context = OutlineContext(original)
+    masters = measure_stems(original, context, profile)
+
+    def skip(glyph):
+        return exact_geometry(glyph, original, family.exact_geometry)
+
+    merged, incompatible = merge_overlaps(original, context, skip)
+    counts = Counter({"intermediate_layers": intermediate, "merged_overlap_glyphs": len(set(merged))})
+    pristine = copy.deepcopy(original) if profile.dots else None
+    if profile.dots:
+        counts["circular_dots"] = round_dots(original, pristine, masters, skip, profile.dots)
     font = copy.deepcopy(original)
     context = OutlineContext(original)
-    masters = measure_stems(original, context, family.profile)
     report = {
         "family": family.name, "version": FONT_VERSION_STRING, "upm": original.upm,
         "original_family": original.familyName,
         "original_version": f"{original.versionMajor}.{original.versionMinor:03d}",
-        "algorithm": "exposed-convex-cubic-fillet-v2", "profile": family.profile.name,
+        "algorithm": "exposed-convex-cubic-fillet-v3", "profile": profile.name,
         "flatness": FLATNESS,
-        "masters": masters, "glyphs": [], "counts": Counter({"intermediate_layers": intermediate}),
+        "masters": masters, "glyphs": [], "counts": counts,
+        "overlaps_kept": sorted(set(incompatible)),
         "exceptions": [],
         "coordinate_policy": "fractional source coordinates; no pre-cu2qu integer rounding",
     }
     for source_glyph, glyph in zip(original.glyphs, font.glyphs):
-        layers = design_layers(glyph, font)
         item = {"name": glyph.name, "export": bool(glyph.export), "layers": [],
                 "rounded_corners": 0, "compatible_support_cubics": 0}
-        if exact_geometry(glyph, font, family.exact_geometry):
+        if skip(glyph):
             item["exact_geometry"] = True
             report["counts"]["exact_geometry_glyphs"] += 1
             report["glyphs"].append(item)
             continue
-        # Special alternate layers may have genuinely different topology. Group
-        # by full shape signature, retaining correspondence within each group.
-        groups = {}
-        for layer in layers:
-            signature = tuple(
-                ("path", shape.closed, tuple(n.type for n in shape.nodes))
-                if hasattr(shape, "nodes") else ("component", shape.name)
-                for shape in layer.shapes)
-            groups.setdefault(signature, []).append(layer)
-        master_ids = {master.id for master in font.masters}
-        master_signatures = [signature for signature, group in groups.items()
-                             if any(layer.layerId in master_ids for layer in group)]
-        if len(master_signatures) > 1:
-            # Do not manufacture compatibility for an incompatible upstream
-            # design: that needs an explicit source correction, not reordering.
-            raise GeometryError(f"{glyph.name}: original master shape topology is incompatible")
-        for group in groups.values():
-            prepared = []
-            for layer in group:
-                source_layer = source_glyph.layers[layer.layerId]
-                polygons = context.polygons(source_glyph, source_layer)
-                contours = [Contour(path) for path in layer.paths]
-                decisions = []
-                entry = {"id": layer.layerId, "name": layer.name, "paths": len(contours),
-                         "width": layer.width, "rounded_corners": 0,
-                         "nodes_before": sum(len(path.nodes) for path in layer.paths),
-                         "components": len(layer.components), "anchors": len(layer.anchors),
-                         "compatible_support_cubics": 0, "classifications": Counter()}
-                for path_index, contour in enumerate(contours):
-                    try:
-                        corners, reasons, reductions = prepare_corners(
-                            contour, polygons, layer_stem(layer, masters), family.profile)
-                    except GeometryError as error:
-                        raise GeometryError(f"{glyph.name}/{layer.name}/path {path_index}: {error}") from error
-                    decisions.append(corners)
-                    entry["classifications"].update(reasons)
-                    for reduction in reductions:
-                        report["exceptions"].append({"glyph": glyph.name, "layer": layer.layerId,
-                                                     "path": path_index,
-                                                     **reduction})
-                prepared.append((contours, decisions, entry))
-            for path_index in range(len(prepared[0][0])):
-                selected = set().union(*(decisions[path_index] for _, decisions, _ in prepared))
+        for group in layer_groups(glyph, font):
+            geometries = [context.polygons(source_glyph, source_glyph.layers[layer.layerId]) for layer in group]
+            stems = [layer_stem(layer, masters) for layer in group]
+            entries = [{"id": layer.layerId, "name": layer.name, "paths": len(layer.paths),
+                        "width": layer.width, "rounded_corners": 0,
+                        "nodes_before": sum(len(path.nodes) for path in layer.paths),
+                        "components": len(layer.components), "anchors": len(layer.anchors),
+                        "compatible_support_cubics": 0, "classifications": Counter()} for layer in group]
+            for path_index in range(len(group[0].paths)):
+                contours = [Contour(layer.paths[path_index]) for layer in group]
+                others = [geometry[:path_index] + geometry[path_index + 1:] for geometry in geometries]
+                try:
+                    corners, reasons, exceptions = plan_corners(contours, geometries, stems, profile, others)
+                except GeometryError as error:
+                    raise GeometryError(f"{glyph.name}/{group[0].name}/path {path_index}: {error}") from error
+                selected = set().union(*corners)
                 joins = []
-                for contours, decisions, entry in prepared:
-                    corners = decisions[path_index]
+                for contour, layer_corners, entry, counter, errors in zip(contours, corners, entries,
+                                                                          reasons, exceptions):
                     if selected:
-                        joins = write_contour(contours[path_index], selected, corners)
-                    active = len(corners)
-                    support = len(selected) - active
+                        joins = write_contour(contour, selected, layer_corners)
+                    active = sum(not corner.support for corner in layer_corners.values())
                     entry["rounded_corners"] += active
-                    entry["compatible_support_cubics"] += support
-                    if support:
+                    entry["compatible_support_cubics"] += len(selected) - active
+                    entry["classifications"].update(counter)
+                    report["exceptions"].extend({"glyph": glyph.name, "layer": entry["id"], "path": path_index,
+                                                 **error} for error in errors)
+                    if selected - layer_corners.keys():
                         report["exceptions"].append({"glyph": glyph.name, "layer": entry["id"],
-                            "path": path_index, "reason": "compatible_unmoved_counterparts",
-                            "nodes": [contours[path_index].indices[i] for i in sorted(selected - corners.keys())]})
-                if joins and len(prepared) > 1:
-                    equalized, kept = equalize_join_ratios(
-                        [contours[path_index].path for contours, _, _ in prepared], joins)
+                            "path": path_index, "reason": "zero_length_counterparts",
+                            "nodes": [contour.indices[i] for i in sorted(selected - layer_corners.keys())]})
+                if joins and len(group) > 1:
+                    equalized, kept = equalize_join_ratios([contour.path for contour in contours], joins)
                     report["counts"]["interpolation_join_ratios"] += equalized
                     report["counts"]["interpolation_join_ratios_kept"] += kept
-            for contours, _, entry in prepared:
-                entry["nodes_after"] = sum(len(contour.path.nodes) for contour in contours)
+            for layer, entry in zip(group, entries):
+                entry["nodes_after"] = sum(len(path.nodes) for path in layer.paths)
                 item["layers"].append(entry)
                 item["rounded_corners"] += entry["rounded_corners"]
                 item["compatible_support_cubics"] += entry["compatible_support_cubics"]

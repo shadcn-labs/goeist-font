@@ -73,7 +73,7 @@ def fontlog(family: Family, reports: list[Path], guard_report: Path | None,
         f"{family.name} {FONT_VERSION_STRING}: FONTLOG", "",
         f"{family.name} is a rounded derivative of {family.upstream_label}. Every outline comes from the",
         "upstream source; advances, kerning, OpenType features, character map and vertical metrics",
-        "are kept, and only corners, serif ends and stroke endings change.", "",
+        "are kept, and only corners, stroke endings, dots and serif ends change.", "",
         "Base",
         f"  {family.upstream_name}, {manifest['repository']} {manifest['tag']} ({manifest['commit']})",
         f"  Source version {manifest['source_version']}. Licence: SIL Open Font License 1.1,"
@@ -82,14 +82,20 @@ def fontlog(family: Family, reports: list[Path], guard_report: Path | None,
         f"  Variable axis: {tag} {low}-{high}, default {default}; "
         f"{' and '.join(family.slopes)} variable fonts. Static styles: {styles}.", "",
         "Modifications",
-        f"  Rounding profile '{profile.name}': squared ends and outer corners {profile.terminal} stem,"
-        f" acute corners {profile.acute} stem,",
-        f"  {'circular arcs' if profile.circular else 'arcs trimmed per edge'}"
-        + (f", straight convex contours as stadiums up to {profile.stadium} stem" if profile.stadium else "")
+        f"  Rounding profile '{profile.name}': circular arcs, squared ends and outer corners {profile.terminal} stem,"
+        f" acute corners {profile.acute} stem, blended between 95 and 125 degrees of turn",
+        "  (one radius rule per corner in every master)"
+        + (f", straight convex contours up to {2 * profile.stadium:g} stems wide as stadiums" if profile.stadium else "")
         + (f", radius at most {profile.local} x the stroke across the corner" if profile.local else "")
         + ".",
-        "  Concave joins, counters and hidden overlap corners keep their drawn construction.",
+        "  Overlapping shapes are merged first wherever every master merges alike; concave joins and counters",
+        "  keep their drawn construction.",
     ]
+    if profile.dots:
+        lines.append("  Near-square dots become circles of the same area, as far as their gaps allow.")
+    if profile.recession:
+        lines.append(f"  Acute apexes recede at most {profile.recession} stem when rounded, so their extremes and"
+                     " spacing stay near the upstream design.")
     if family.exact_geometry:
         lines.append(f"  U+{family.exact_geometry.start:04X}-U+{family.exact_geometry.stop - 1:04X}"
                      " keep their exact upstream outlines.")
@@ -103,12 +109,20 @@ def fontlog(family: Family, reports: list[Path], guard_report: Path | None,
         lines += ["", f"  {slope.title()}: measured stems {stems} units.",
                   f"    {counts['rounded_corners']} corners rounded over {counts['design_layers']} design layers,"
                   f" {reductions} with a locally reduced radius,"
-                  f" {counts.get('compatible_support_cubics', 0)} zero-length support curves for interpolation."]
+                  f" {counts.get('compatible_support_cubics', 0)} support fillets for interpolation."]
+        optical = [f"{counts[key]} {label}" for key, label in (
+            ("merged_overlap_glyphs", "glyphs with merged overlaps"), ("circular_dots", "glyphs whose dots became circles"))
+            if counts.get(key)]
+        if optical:
+            lines.append(f"    {', '.join(optical)}.")
+        matched = counts.get("matched_join_directions", 0)
+        if matched:
+            lines.append(f"    {matched} fillets meeting curves given one join direction in every master.")
         joins = counts.get("interpolation_join_ratios", 0)
         if joins:
-            lines.append(f"    {joins} fillet joins on turning curves given one handle ratio in every master;"
+            lines.append(f"    {joins} fillet joins on turning edges given one handle ratio in every master;"
                          f" {counts.get('interpolation_join_ratios_kept', 0)} kept circular handles, so the variable"
-                         " font can still bend at those joins between masters.")
+                         " font can still bend slightly at those joins between masters.")
         shape = report.get("soft_serif")
         if shape:
             lines += [f"    {shape['softened']} serif tips thickened to {shape['tip']} units and closed with a"

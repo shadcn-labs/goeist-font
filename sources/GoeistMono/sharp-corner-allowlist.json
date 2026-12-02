@@ -1,0 +1,57 @@
+{
+  "bar_bar_bar_greater.liga": {
+    "slopes": [
+      "italic"
+    ],
+    "reason": "Italic |||>: in Geist Mono Italic the bars touch the > only at Thin and Black, so the masters cannot merge alike; the junction corners stay sharp."
+  },
+  "bar_bar_greater.liga": {
+    "slopes": [
+      "italic"
+    ],
+    "reason": "Italic ||>: in Geist Mono Italic the bars touch the > only at Thin and Black, so the masters cannot merge alike; the junction corners stay sharp."
+  },
+  "bar_greater.liga": {
+    "slopes": [
+      "italic"
+    ],
+    "reason": "Italic |>: in Geist Mono Italic the bar touches the > only at Thin and Black, so the masters cannot merge alike; the junction corners stay sharp."
+  },
+  "less_bar.liga": {
+    "slopes": [
+      "italic"
+    ],
+    "reason": "Italic <|: Geist Mono Italic's masters merge the < and the bar into differently structured outlines; the junction corners stay sharp."
+  },
+  "less_bar_bar.liga": {
+    "slopes": [
+      "italic"
+    ],
+    "reason": "Italic <||: Geist Mono Italic's masters merge the < and the bars into differently structured outlines; the junction corners stay sharp."
+  },
+  "less_bar_bar_bar.liga": {
+    "slopes": [
+      "italic"
+    ],
+    "reason": "Italic <|||: Geist Mono Italic's masters merge the < and the bars into differently structured outlines; the junction corners stay sharp."
+  },
+  "less_equal_greater.liga": {
+    "slopes": [
+      "italic"
+    ],
+    "reason": "Italic <=>: Geist Mono Italic's masters merge its strokes into differently structured outlines; one junction corner stays sharp at Regular."
+  },
+  "uni0162": {
+    "slopes": [
+      "upright"
+    ],
+    "reason": "Ţ: Geist Mono's Thin leaves a 2-unit ledge where the cedilla leaves the stem, too short to hold a round."
+  },
+  "uni046B": {
+    "slopes": [
+      "upright",
+      "italic"
+    ],
+    "reason": "ѫ: Geist Mono's masters join the bar and diagonals into differently structured outlines, so their junction corners stay sharp."
+  }
+}

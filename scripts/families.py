@@ -16,32 +16,49 @@ FONT_VERSION_STRING = f"{FONT_VERSION[0]}.{FONT_VERSION[1]:03d}"
 class Profile:
     """Fillet radii as multiples of the measured vertical stem.
 
-    `terminal` applies to convex corners turning up to 110° (squared stem
-    endings, outer corners); `acute` to sharper convex corners (apexes and
-    diagonal cuts). `circular` keeps every fillet a circular arc by shrinking
-    the radius where a short edge limits the trim. `stadium`, if set, turns
-    straight-edged convex contours (dots, bars, slashes) into stadiums and
-    circles: their radius is half the contour's width, at most `stadium` stems.
-    `local`, if set, also caps each radius at that fraction of the ink
-    thickness measured across the corner, so hairlines in a high-contrast
-    design round in proportion to themselves rather than to the stem.
+    Every fillet is a circular arc. `terminal` applies to convex corners
+    turning up to 95° (squared stem endings, outer corners), `acute` to corners
+    turning 125° or more (apexes and diagonal cuts); in between the radius
+    blends smoothly, so near-symmetric apexes never get different radii.
+    `stadium`, if set, turns simple straight-edged convex contours without a
+    hole and at most 2 × `stadium` stems wide (bars, slashes) into stadiums:
+    their radius is half the contour's width. `local`, if set, caps each radius at that
+    fraction of the ink thickness measured across the corner, so thin strokes
+    round in proportion to themselves rather than to the stem.
+
+    The optical corrections, each off when unset: `dots` turns small square
+    dots that far toward circles of the same area (1: a circle), since an
+    inscribed circle keeps only π/4 of a square; `recession` caps the radius
+    of acute apexes so their rounded tip recedes at most that many stems
+    (allowing more as corners blend toward square), keeping the extremes of
+    A, V, x, `>` and arrowheads, and so their spacing, near Geist's.
     """
     name: str
     terminal: float
     acute: float
-    circular: bool = False
     stadium: float | None = None
     local: float | None = None
+    dots: float | None = None
+    recession: float | None = None
+
+    def acuteness(self, turn: float) -> float:
+        """0 for a corner turning up to 95°, 1 from 125°, smooth in between."""
+        t = min(1.0, max(0.0, (turn - 95) / 30))
+        return t * t * (3 - 2 * t)
+
+    def factor(self, turn: float) -> float:
+        """Radius per stem for a corner turning `turn` degrees."""
+        return self.terminal - (self.terminal - self.acute) * self.acuteness(turn)
 
 
 # Goeist: soft terminals with restrained acute joins.
-SOFT = Profile("soft", terminal=0.52, acute=0.22)
+SOFT = Profile("soft", terminal=0.52, acute=0.22, local=0.5, dots=1.0, recession=0.15)
 # Goeist Mono: one round tool for every exposed corner, after ABC Diatype
 # Rounded Mono: semicircular terminals and slabs, round dots, rounded apexes.
-ROUND_NIB = Profile("round-nib", terminal=0.52, acute=0.52, circular=True, stadium=1.5)
+ROUND_NIB = Profile("round-nib", terminal=0.52, acute=0.52, stadium=1.5, local=0.5, dots=1.0, recession=0.15)
 # Goeist Serif: circular fillets bounded by the local stroke, after Fraunces'
 # SOFT axis: a third of a stem on stem corners, a half-round on hairlines.
-SOFT_SERIF = Profile("soft-serif", terminal=0.33, acute=0.22, circular=True, local=0.5)
+SOFT_SERIF = Profile("soft-serif", terminal=0.33, acute=0.22, local=0.5)
 
 
 @dataclass(frozen=True)
