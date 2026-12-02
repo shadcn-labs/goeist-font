@@ -4,6 +4,10 @@
 
 Use the [Font Issue Report](https://github.com/shadcn-labs/goeist-font/issues/new?template=BUG_REPORT.md). Include the font family, steps to reproduce, screenshots, OS and software. The internal font version and npm package version are separate; include both when reporting a package issue.
 
+## Pull requests
+
+Every pull request that changes outlines, spacing or a font file includes before and after images: the affected glyphs from the base branch and from the pull request, at the weights and styles the change touches, rendered from the built fonts (for example with `hb-view`). Where the change is small, add an overlay of both outlines with the removed and added ink in different colours. Without images a reviewer cannot judge a type change.
+
 ## Build
 
 Requires Python 3.12 and `make`. The first command creates `venv/` and installs the locked Python toolchain. No Glyphs application, native font editor, or separately installed autohinter is required. Subsequent builds work offline with the installed environment and vendored sources.
